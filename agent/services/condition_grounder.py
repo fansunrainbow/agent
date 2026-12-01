@@ -38,12 +38,12 @@ class ConditionGrounder:
 
     @staticmethod
     def _number(text: str) -> float | int | None:
-        match = re.search(r"(-?\d+(?:\.\d+)?)\s*(亿|万|千|百|%)?", text)
+        match = re.search(r"(-?\d+(?:\.\d+)?)\s*(亿|万|千|百|%|[wW](?![A-Za-z0-9_]))?", text)
         if not match:
             return None
         value = float(match.group(1)) * {
-            "亿": 100_000_000, "万": 10_000, "千": 1_000, "百": 100, "%": 0.01,
-        }.get(match.group(2), 1)
+            "亿": 100_000_000, "万": 10_000, "w": 10_000, "千": 1_000, "百": 100, "%": 0.01,
+        }.get((match.group(2) or "").lower(), 1)
         return int(value) if value.is_integer() else value
 
     @staticmethod
@@ -193,6 +193,15 @@ class ConditionGrounder:
         match = re.search(r"(?P<low>\d{1,3})\s*(?:到|至|[-~—－])\s*(?P<high>\d{1,3})\s*岁", clause)
         if match:
             return match.group(0), "between", [int(match.group("low")), int(match.group("high"))]
+        comparators = {"大于": "gt", "超过": "gt", "高于": "gt", ">": "gt",
+                       "小于": "lt", "低于": "lt", "<": "lt",
+                       "大于等于": "gte", "不低于": "gte", ">=": "gte",
+                       "小于等于": "lte", "不超过": "lte", "不高于": "lte", "<=": "lte",
+                       "等于": "eq", "=": "eq"}
+        operators = "|".join(re.escape(op) for op in sorted(comparators, key=len, reverse=True))
+        match = re.search(rf"年龄(?:为)?\s*(?P<op>{operators})\s*(?P<age>\d{{1,3}})\s*岁", clause)
+        if match:
+            return match.group(0), comparators[match.group("op")], int(match.group("age"))
         match = re.search(r"(?P<age>\d{1,3})\s*岁\s*(?P<op>及以上|以上|及以下|以下)", clause)
         if match:
             operators = {"以上": "gt", "及以上": "gte", "以下": "lt", "及以下": "lte"}
@@ -237,10 +246,46 @@ class ConditionGrounder:
         if time_condition:
             conditions.append(time_condition)
 
+        clause_text = query
+        bucket_rule = re.search(r"(?:如下规则|以下规则)[：:]\s*(?P<rules>1[、.]\s*.+)$", query)
+        age_group = self.dimensions.get("age_group", {})
+        age_alias = next((alias for alias in age_group.get("aliases", []) if alias in query), None)
+        if age_alias and bucket_rule:
+            comparison = {"小于": "<", "大于": ">", "小于等于": "<=", "大于等于": ">="}
+            rules = re.split(r"(?:^|\s+)\d+[、.]\s*", bucket_rule["rules"])[1:]
+            requested = [
+                [(comparison[op], int(value)) for op, value in re.findall(r"(小于等于|大于等于|小于|大于)(\d+)", rule)]
+                for rule in rules
+            ]
+            registered = [
+                [(op, int(value)) for op, value in re.findall(r"(>=|<=|>|<)\s*(\d+)", bucket["condition"])]
+                for bucket in age_group.get("buckets", [])
+            ]
+            # The registered bands use a contiguous final bucket, inclusive at its lower bound.
+            if requested and registered and len(requested[-1]) == len(registered[-1]) == 1:
+                (op, value), (registered_op, registered_value) = requested[-1][0], registered[-1][0]
+                if (op, registered_op, value) == (">", ">=", registered_value):
+                    requested[-1][0] = registered[-1][0]
+            valid_syntax = all(re.fullmatch(
+                r"(?:(?:小于等于|大于等于|小于|大于)\d+岁?[、，,；;。\s]*)+", rule,
+            ) for rule in rules)
+            if requested != registered or not registered or not valid_syntax:
+                add(
+                    original_surface=age_alias, semantic_type="dimension", target="age_group",
+                    source=self.store.source("dimensions.yaml"), status="ambiguous", confidence=0.0,
+                    reason="请求的年龄区间与已注册年龄段不一致。",
+                    question="请确认是否按已注册的年龄段分组。",
+                    candidates=[bucket["label"] for bucket in age_group.get("buckets", [])],
+                )
+            clause_text = query[:bucket_rule.start()]
+        if age_alias and any(marker in clause_text for marker in ("分布", "分组", "按")):
+            add(original_surface=age_alias, semantic_type="dimension", target="age_group",
+                source=self.store.source("dimensions.yaml"), confidence=1.0)
+
         metric_catalog = self._metric_catalog()
         dimension_catalog = self._dimension_catalog()
         concept_catalog = self._concept_catalog()
-        clauses = [item.strip() for item in self.SPLIT_PATTERN.split(query) if item.strip()]
+        clauses = [item.strip() for item in self.SPLIT_PATTERN.split(clause_text) if item.strip()]
 
         for clause in clauses:
             segment_items = self._segment_conditions(clause, query)
@@ -330,6 +375,7 @@ class ConditionGrounder:
                         scope=f"metric:{match['target']}", patch_action=self._patch_action(query, "dimension"),
                     )
 
+            concept_matches = self._catalog_matches(clause, concept_catalog)
             value_result = self.dimension_tool.find_values(clause)
             value_surfaces: list[str] = []
             for value in value_result.data or []:
@@ -338,6 +384,13 @@ class ConditionGrounder:
                     continue
                 start = clause.find(surface)
                 if start >= 0 and any(start < end and begin < start + len(surface) for begin, end in metric_spans):
+                    continue
+                if any(
+                    self.dictionary.get(match["target"], {}).get("category") == "hierarchy"
+                    and self.dictionary[match["target"]].get("dimension") == value["dimension_id"]
+                    and match["start"] <= start < start + len(surface) <= match["end"]
+                    for match in concept_matches
+                ):
                     continue
                 value_surfaces.append(surface)
                 action = self._patch_action(query, "dimension")
@@ -354,6 +407,8 @@ class ConditionGrounder:
                     continue
                 if age and match["target"] in {"age", "age_group"}:
                     continue
+                if age_alias and age_alias in clause and match["target"] == "age":
+                    continue
                 if any(item.target == match["target"] and item.original_surface in clause for item in conditions):
                     continue
                 add(
@@ -361,7 +416,7 @@ class ConditionGrounder:
                     source=self.store.source("dimensions.yaml"), confidence=1.0,
                 )
 
-            for match in self._catalog_matches(clause, concept_catalog):
+            for match in concept_matches:
                 if any(match["start"] < end and begin < match["end"] for begin, end in metric_spans):
                     continue
                 if any(surface and surface in match["alias"] for surface in value_surfaces):
@@ -393,9 +448,10 @@ class ConditionGrounder:
                         break
 
             if not metric_matches and not segment_items:
-                operator, value = self._operator_value(clause)
-                ranking = re.search(r"(.+?)(?:最高|最低|排名|前\d+)", clause)
-                unknown_surface = self._clean_unknown_surface(ranking.group(1) if ranking else clause.split("超过")[0].split("低于")[0])
+                remainder = clause.replace(age[0], "", 1) if age else clause
+                operator, value = self._operator_value(remainder)
+                ranking = re.search(r"(.+?)(?:最高|最低|排名|前\d+)", remainder)
+                unknown_surface = self._clean_unknown_surface(ranking.group(1) if ranking else remainder.split("超过")[0].split("低于")[0])
                 if (operator is not None or ranking) and len(unknown_surface) >= 2:
                     add(
                         original_surface=unknown_surface, semantic_type="metric", source="unmatched_user_phrase",
@@ -428,7 +484,11 @@ class ConditionGrounder:
             item.original_surface for item in conditions
             if item.status != "unsupported" and item.semantic_type in {"metric", "dimension", "concept", "time"}
         }
-        for match in re.finditer(r"(?:查询|筛选|找|只看|帮我找)?(?P<surface>[\u4e00-\u9fffA-Za-z]{2,12})客户(?:中|里|的|。|，|,|$)", query):
+        for match in re.finditer(
+            r"(?:查询|筛选|找|只看|帮我找)?(?P<surface>[\u4e00-\u9fffA-Za-z]{2,12})客户"
+            r"(?=中|里|的|。|，|,|有多少|有几位|有几名|数量|人数|数[？?。\s]*$|[？?]|$)",
+            query,
+        ):
             surface = self._clean_unknown_surface(match.group("surface"))
             unnegated = surface.lstrip("非不")
             if not surface or any(
@@ -462,14 +522,38 @@ class ConditionGrounder:
                 question=f"不支持分析维度“{surface}”。请改用已注册的客户等级、状态、性别、年龄、学历、地区或机构维度。",
             )
 
+        dimension_targets = {item.target for item in conditions if item.semantic_type == "dimension"}
+        holding_breakdown = self.language.get("holding_product_breakdown", {})
+        breakdown = re.search(holding_breakdown["pattern"], query) if holding_breakdown else None
+        if breakdown and any(item.semantic_type == "metric" and item.operator for item in conditions):
+            add(original_surface=breakdown[0], semantic_type="metric", target=holding_breakdown["measure"],
+                source=self.store.source("agent_language.yaml"), confidence=1.0, scope="holding_product_breakdown")
+            for target in holding_breakdown["group_by"]:
+                if target not in dimension_targets:
+                    add(original_surface=breakdown[0], semantic_type="dimension", target=target,
+                        source=self.store.source("agent_language.yaml"), confidence=1.0)
+
+        if any(marker in query for marker in self.language.get("intent_markers", {}).get("group_analysis", [])):
+            inferred_dimensions = {}
+            if {"parent_branch", "branch", "province"}.issubset(dimension_targets) and "city" not in dimension_targets:
+                inferred_dimensions["city"] = "省市分布"
+            if "branch" in dimension_targets and "parent_branch" not in dimension_targets and "营业部分布" in query:
+                inferred_dimensions["parent_branch"] = "营业部所属分公司"
+            for target, surface in inferred_dimensions.items():
+                add(original_surface=surface, semantic_type="dimension", target=target,
+                    source=self.store.source("dimensions.yaml"), confidence=1.0)
+
         for metric_id, hint in self.language.get("metric_hints", {}).items():
             if any(item.target == metric_id for item in conditions):
                 continue
-            if metric_id in self.metrics and any(marker in query for marker in hint.get("subject_markers", [])) and any(
-                marker in query for marker in hint.get("request_markers", [])
+            requested = next((marker for marker in hint.get("request_markers", []) if marker in query), None)
+            if requested in {"分布", "分析统计"} and any(
+                item.semantic_type == "metric" and item.status == "resolved" for item in conditions
             ):
+                continue
+            if requested and metric_id in self.metrics and any(marker in query for marker in hint.get("subject_markers", [])):
                 add(
-                    original_surface=next(marker for marker in hint["request_markers"] if marker in query),
+                    original_surface=requested,
                     semantic_type="metric", target=metric_id, source=self.store.source("agent_language.yaml"),
                     confidence=1.0, patch_action=self._patch_action(query, "metric"),
                 )

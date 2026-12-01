@@ -191,7 +191,7 @@ def test_unsupported_subject_combination_is_rejected():
     assert caught.value.code == "SQL_UNSUPPORTED_COMBINATION"
 
 
-def test_all_38_registered_metric_contracts_compile():
+def test_all_registered_metric_contracts_compile():
     generator = SQLGenerator()
     compiled = []
     for metric_id in generator.catalog.metrics:
@@ -201,4 +201,4 @@ def test_all_38_registered_metric_contracts_compile():
         artifact = generator.generate(f"metric-audit-{metric_id}", plan, validation)
         assert metric_id in artifact.metric_aliases
         compiled.append(metric_id)
-    assert len(compiled) == 38
+    assert "star_market_trade_amount" in compiled

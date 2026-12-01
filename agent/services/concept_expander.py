@@ -58,14 +58,19 @@ class ConceptExpander:
             or source.get("field") != dimension.get("source_field")
         ):
             return "Expansion source 与 Dimension Registry 不一致。"
-        actual_values = {
-            row.get(source["field"])
-            for row in self.store.csv_rows(source["table"])
-            if row.get(source["field"])
-        }
+        if source.get("verified_from") == "value_mapping":
+            mapping = self.store.yaml("value_mappings.yaml").get("mappings", {}).get(dimension_id, {})
+            included_codes = {item["code"] for item in self.dictionary[concept_id].get("includes", [])}
+            actual_values = set(mapping.get("values", {})) & included_codes
+        else:
+            actual_values = {
+                row.get(source["field"])
+                for row in self.store.csv_rows(source["table"])
+                if row.get(source["field"])
+            }
         missing = [value for value in self._values(expansion.get("canonical_value")) if value not in actual_values]
         if missing:
-            return f"Canonical value 不存在于真实数据快照: {missing}"
+            return f"Canonical value 未通过注册来源验证: {missing}"
         value_type = self.operators[operator].get("value_type")
         if value_type == "list" and not isinstance(expansion.get("canonical_value"), list):
             return "集合操作符要求 canonical_value 为列表。"
@@ -142,7 +147,7 @@ class ConceptExpander:
                 item.status == "resolved" and item.semantic_type == "metric"
                 for item in state.grounded_conditions
             )
-            relation_target = None if has_metric else next(
+            relation_target = None if has_metric or expansion["source"]["table"] != "dim_product" else next(
                 (target for marker, target in self.relation_targets.items() if marker in state.user_query),
                 None,
             )

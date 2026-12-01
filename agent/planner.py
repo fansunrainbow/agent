@@ -323,6 +323,11 @@ class Planner:
             }
             group_by = [item for item in dimensions if item not in filtered_dimensions]
 
+        holding_breakdown = next((item for item in resolved if item.scope == "holding_product_breakdown"), None)
+        if holding_breakdown:
+            group_by = self.language["holding_product_breakdown"]["group_by"]
+            metrics = [holding_breakdown.target]
+
         limit_match = re.search(
             r"(?:前|top\s*)(\d+)|(?:最高|最低)的?(\d+)(?:名|个|人)",
             state.user_query,
@@ -397,8 +402,11 @@ class Planner:
 
         status = "needs_clarification" if ambiguities else "ready"
         confidence = 0.5 if ambiguities else 1.0
-        having = metric_filters if group_by else []
-        if group_by:
+        cohort_filtering = holding_breakdown or re.search(
+            r"(?:大于|高于|超过|小于|低于|不低于|不少于)[^，。；]{1,15}的客户", state.user_query,
+        )
+        having = metric_filters if group_by and not cohort_filtering else []
+        if having:
             metric_filter_ids = {id(item) for item in metric_filters}
             filters = [item for item in filters if id(item) not in metric_filter_ids]
         plan_data = {
@@ -421,7 +429,7 @@ class Planner:
         }
 
         previous = state.conversation_context.get("previous_plan")
-        if isinstance(previous, dict) and not self.context_manager.is_new_task(state.user_query):
+        if isinstance(previous, dict):
             plan_data, changes = self.context_manager.apply(
                 previous, plan_data, state.conversation_context.get("parent_plan_id"), patch_operations,
                 query=state.user_query, metrics=self.metrics,
@@ -437,14 +445,6 @@ class Planner:
                 "patch_status": self.context_manager.patch_result_status(changes),
                 "status_before": previous.get("status"),
                 "status_after": plan_data.get("status"),
-                "result_plan": deepcopy(plan_data),
-            }
-        elif isinstance(previous, dict):
-            state.conversation_context["plan_patch"] = {
-                "operation": "reset",
-                "parent_plan_id": state.conversation_context.get("parent_plan_id") or "previous_plan",
-                "patch_operation": [], "patch_target": [], "changes": [],
-                "status_before": previous.get("status"), "status_after": plan_data.get("status"),
                 "result_plan": deepcopy(plan_data),
             }
 

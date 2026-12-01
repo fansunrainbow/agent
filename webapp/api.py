@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -31,19 +32,24 @@ app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "mode": service.database_mode(), "raw_sql_api": False}
+    start, end = service.profile_metrics.available_period()
+    return {
+        "status": "ok", "mode": service.database_mode(), "raw_sql_api": False,
+        "customer_profile_period": {"start": start, "end": end},
+    }
 
 
 @app.post("/api/chat")
 def chat(request: ChatRequest) -> dict[str, Any]:
-    return service.chat(request.message, request.conversation_id, request.execute)
+    return service.chat(request.message, request.conversation_id, request.execute, save_history=True)
 
 
 @app.get("/api/conversations/{conversation_id}")
 def conversation(conversation_id: str) -> dict[str, Any]:
-    if conversation_id not in service.conversations:
+    messages = service.get_conversation(conversation_id)
+    if not messages:
         raise HTTPException(404, "conversation not found")
-    return {"conversation_id": conversation_id, "messages": service.conversations[conversation_id]}
+    return {"conversation_id": conversation_id, "messages": messages}
 
 
 def _query_part(query_id: str, key: str):
@@ -71,8 +77,8 @@ def query_trace(query_id: str):
 
 
 @app.get("/api/customer/{customer_id}/profile")
-def customer_profile(customer_id: str):
-    return service.customer_analysis(customer_id)
+def customer_profile(customer_id: str, start_date: date | None = None, end_date: date | None = None):
+    return service.customer_analysis(customer_id, start_date=start_date, end_date=end_date)
 
 
 @app.post("/api/segments/evaluate")
@@ -90,6 +96,7 @@ def opportunities(customer_id: str | None = None):
         "status": analysis.get("status"), "mode": analysis.get("mode"), "customer_id": customer_id,
         "items": analysis.get("opportunities", []), "strategies": analysis.get("strategies", []),
         "trace": analysis.get("trace"), "message": analysis.get("message"),
+        "profile_warnings": analysis.get("profile_warnings", []),
     }
 
 
@@ -104,5 +111,5 @@ if dist.exists():
 
     @app.get("/{path:path}")
     def frontend(path: str):
-        candidate = dist / path
-        return FileResponse(candidate if candidate.is_file() else dist / "index.html")
+        candidate = (dist / path).resolve()
+        return FileResponse(candidate if candidate.is_relative_to(dist.resolve()) and candidate.is_file() else dist / "index.html")

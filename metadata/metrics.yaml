@@ -1485,6 +1485,37 @@ metrics:
       decimal_places: 2
 
 
+  star_market_trade_amount:
+    name: 科创板交易金额
+    domain: trading
+    description: 科创板产品的买入金额与卖出金额之和。
+    source_tables: [dwd_cust_tran_d, dim_product]
+    source_fields:
+      - dwd_cust_tran_d.buy_amt
+      - dwd_cust_tran_d.sell_amt
+      - dwd_cust_tran_d.prdt_id
+      - dim_product.prdt_id
+      - dim_product.prdt_type_name
+    join:
+      left_table: dwd_cust_tran_d
+      right_table: dim_product
+      on: prdt_id
+    filter: prdt_type_name = '科创板'
+    expression: COALESCE(buy_amt, 0) + COALESCE(sell_amt, 0)
+    grain: [customer, date, product]
+    time_semantics: daily_flow
+    aggregation:
+      default: sum
+    constraints:
+      required_time_range: true
+    aliases: [科创板交易量, 科创板交易额, 科创板成交额]
+    null_policy: treat_as_zero
+    explain:
+      formula_text: 科创板交易金额 = 科创板买入金额 + 科创板卖出金额
+      unit: 元
+      decimal_places: 2
+
+
   fund_trade_amount:
     name: 基金交易金额
     domain: trading

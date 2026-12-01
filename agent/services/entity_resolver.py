@@ -42,6 +42,11 @@ class EntityResolver:
                     if not surface:
                         continue
                     surface = surface.strip(" 的")
+                    if entity_type in {"branch", "parent_branch"} and re.fullmatch(
+                        r"(?:各|每个|所有)?(?:分公司|营业部|上级机构)(?:的?(?:各|每个|所有)(?:分公司|营业部|上级机构))?",
+                        surface,
+                    ):
+                        continue
                     if covered_by_categorical_dimension(entity_type, surface):
                         continue
                     if any(
@@ -74,6 +79,10 @@ class EntityResolver:
         for item in exact.data or []:
             entity_type = item["entity_type"]
             surface = str(item["surface"])
+            if entity_type == "product" and not re.search(
+                rf"{re.escape(surface)}(?!代码|编号)", query
+            ) and surface in {"证券", "股票", "产品"}:
+                continue
             if entity_type == "product" and any(surface in identifier for identifier in customer_identifiers):
                 continue
             if covered_by_categorical_dimension(entity_type, surface):
@@ -93,7 +102,8 @@ class EntityResolver:
                 continue
             relation_target = None
             position = query.find(surface)
-            prefix = query[max(0, position - 6):position] if position >= 0 else ""
+            before = query[:position] if position >= 0 else ""
+            prefix = re.sub(r"(?:证券|股票|产品)?(?:代码|编号)[:：]?$", "", before)[-6:]
             suffix = query[position + len(surface):position + len(surface) + 6] if position >= 0 else ""
             if entity_type == "product":
                 if any(marker in prefix or marker in suffix for marker in ("持有", "持仓")):
@@ -145,6 +155,8 @@ class EntityResolver:
             item.status == "resolved"
             and item.semantic_type == "dimension"
             and item.target in {"product_primary_category", "product_secondary_category"}
+            and item.value is not None
+            and item.scope is None
             for item in state.grounded_conditions
         )
         relation_target = None
@@ -179,6 +191,15 @@ class EntityResolver:
                 "candidates": [],
             }
             payload["relation_target"] = mention.get("relation_target")
+            if payload["relation_target"] == "held_product":
+                position = state.user_query.find(mention["surface"])
+                prefix = re.sub(
+                    r"(?:证券|股票|产品)?(?:代码|编号)[:：]?$", "", state.user_query[:position],
+                )[-24:]
+                if position >= 0 and re.search(
+                    r"(?:[Qq][1-4]|季度|期|月)末(?:的|普通账户|信用账户)*(?:持有|持仓)$", prefix
+                ):
+                    payload["relation_target"] = "period_end_held_product"
             payload["relation_operator"] = mention.get("relation_operator", "exists")
             payload["source"] = result.source
             resolved_entities.append(payload)
@@ -202,7 +223,7 @@ class EntityResolver:
                     else "实体未在受控数据中找到。" if condition_status == "unsupported" else None
                 ),
                 question=(
-                    "请选择具体实体。" if condition_status == "ambiguous"
+                    f"“{mention['surface']}”有多个候选，请补充证券代码或具体实体名称。" if condition_status == "ambiguous"
                     else "请核对实体名称或代码。" if condition_status == "unsupported" else None
                 ),
                 patch_action="ADD_FILTER" if mention.get("relation_target") else None,

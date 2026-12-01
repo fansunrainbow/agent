@@ -10,7 +10,7 @@ from ..models import CustomerFeature, CustomerTag
 class CustomerProfileService:
     SECTIONS = {
         "basic_profile": ["age", "gender", "customer_level", "customer_status", "customer_type", "city", "province", "branch", "parent_branch"],
-        "asset_profile": ["average_total_asset", "period_end_asset", "asset_change", "asset_change_rate", "cash_asset"],
+        "asset_profile": ["average_total_asset", "period_start_asset", "period_end_asset", "asset_change", "asset_change_rate", "cash_asset"],
         "holding_profile": ["holding_market_value", "stock_holding_value", "fund_holding_value", "bond_holding_value", "wealth_management_holding_value"],
         "trading_profile": ["trade_amount", "trade_count", "stock_trade_amount", "fund_trade_amount"],
         "fund_flow_profile": ["total_inflow", "total_outflow", "net_inflow"],

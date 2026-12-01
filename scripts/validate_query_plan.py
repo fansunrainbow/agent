@@ -609,6 +609,16 @@ def validate_semantics(
 
     for metric in sorted(referenced_metrics(plan) & metric_ids):
         for dimension in sorted(referenced_dimensions(plan) & dimension_ids):
+            if (
+                intent == "group_analysis"
+                and plan.get("metrics") == ["holding_market_value"]
+                and metric not in plan["metrics"]
+                and dimension in plan.get("group_by", [])
+                and dimension in {"product_primary_category", "product_secondary_category"}
+                and any(path.startswith("filters") and item.get("type") == "metric" and item.get("target") == metric
+                        for path, item in walk_all_filters(plan))
+            ):
+                continue
             if not compatible_metric_dimension(
                 metric, dimension, metrics_data, dimensions_data, joins_data
             ):
@@ -736,6 +746,7 @@ def validate_semantics(
         elif filter_type == "entity":
             relation_to_type = {
                 "held_product": "product",
+                "period_end_held_product": "product",
                 "traded_product": "product",
                 "branch": "branch",
                 "parent_branch": "parent_branch",

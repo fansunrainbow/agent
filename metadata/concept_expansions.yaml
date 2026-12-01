@@ -1,4 +1,18 @@
 expansions:
+  bachelor_or_above:
+    concept_id: bachelor_or_above
+    concept_type: hierarchy
+    target_type: dimension_filter
+    target_dimension: education
+    operator: in
+    canonical_value: ["6000004", "6000003", "6000002"]
+    source:
+      table: ads_cust_info_d
+      field: edu_cd
+      verified_from: value_mapping
+    version: "1.0"
+    enabled: true
+
   stock_product:
     concept_id: stock_product
     concept_type: category

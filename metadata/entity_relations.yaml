@@ -25,6 +25,20 @@ relations:
     grain_strategy: correlated_exists
     enabled: true
 
+  period_end_held_product:
+    relation_type: association
+    source_entity: customer
+    target_entity: product
+    source_table: ads_cust_info_d
+    target_table: dwd_cust_hold_d
+    correlation_key: pty_id
+    entity_field: prdt_id
+    verified_join: customer_to_holding
+    cardinality: one_to_many
+    grain_strategy: correlated_exists
+    time_scope: period_end
+    enabled: true
+
   product:
     relation_type: association
     source_entity: customer

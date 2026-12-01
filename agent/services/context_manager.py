@@ -21,6 +21,20 @@ class ContextManager:
         return any(marker in query for marker in cls.NEW_TASK_MARKERS)
 
     @classmethod
+    def uses_previous_plan(cls, query: str, previous: dict[str, Any]) -> bool:
+        if cls.is_new_task(query):
+            return False
+        if query.lstrip(" ，,").startswith((
+            "那就", "那么", "那只", "那再", "再", "接着", "只看", "继续", "从低到高", "从高到低",
+            "升序", "降序", "不限制", "上述", "其中", "这些客户", "这批客户",
+            *cls.REMOVE_MARKERS, *cls.REPLACE_MARKERS, *cls.KEEP_MARKERS,
+        )) or re.search(r"刚才|上一问|上一轮|(?:时间|日期|季度|月份|地区|城市|条件|指标)不变", query):
+            return True
+        return any(item.get("type") == "time" for item in previous.get("ambiguities", [])) and bool(
+            re.fullmatch(r"(?=.*(?:\d|季度|月))[0-9Qq一二三四五六七八九十年月日季第度至到期初末/\-~—－ ]+[。！？!?]?", query)
+        )
+
+    @classmethod
     def is_keep_request(cls, query: str) -> bool:
         return any(marker in query for marker in cls.KEEP_MARKERS) and not any(
             marker in query for marker in cls.REPLACE_MARKERS
@@ -343,10 +357,12 @@ class ContextManager:
         metrics = metrics or {}
         successful_patch = any(patch.patch_status == "APPLIED" for patch in patches) or ContextManager.is_keep_request(query)
         ambiguities = deepcopy(patch_ambiguities)
+        current_time_ambiguities = [item for item in fragment.get("ambiguities", []) if item.get("type") == "time"]
+        ambiguities.extend(deepcopy(current_time_ambiguities))
 
         for item in plan.get("ambiguities", []):
             kind = item.get("type")
-            if kind == "time" and plan.get("time_range") is not None:
+            if kind == "time" and (plan.get("time_range") is not None or current_time_ambiguities):
                 continue
             if kind == "metric" and plan.get("metrics"):
                 continue

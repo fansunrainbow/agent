@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict, is_dataclass
+from datetime import date
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -8,15 +10,46 @@ from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from agent.orchestrator import AgentOrchestrator
+from agent.services.metadata_store import MetadataStore
 from database import DatabaseConfig, create_readonly_connection
 from database.privacy import safe_records
+from guardrail.catalog import MetadataCatalog
 from guardrail.execution_manager import ExecutionManager
 from guardrail.sql_generator import SQLGenerationError, SQLGenerator
 from marketing.tools import MarketingTools
+from .chat_history import ChatHistory
+from .profile_metrics import ProfileMetrics
 
 
 ROOT = Path(__file__).resolve().parents[1]
+GEOGRAPHIC_FIELDS = {"city": "city_name", "province": "prov_name"}
+
+
+@lru_cache(maxsize=8)
+def _mysql_dimension_values(config: DatabaseConfig, field: str) -> tuple[str, ...]:
+    connection = create_readonly_connection(config)
+    try:
+        if not connection.capability_check().readonly_verified:
+            return ()
+        connection.set_statement_timeout(config.query_timeout)
+        cursor = connection.cursor()
+        cursor.execute(f"SELECT DISTINCT `{field}` FROM ads_cust_info_d WHERE `{field}` IS NOT NULL")
+        return tuple(sorted(str(row[0]) for row in cursor.fetchall() if row[0]))
+    finally:
+        connection.close()
+
+
+def _load_geographic_values(dimension_id: str) -> tuple[str, ...]:
+    field = GEOGRAPHIC_FIELDS.get(dimension_id)
+    if not field or not all(os.getenv(key) for key in ("DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD")):
+        return ()
+    try:
+        return _mysql_dimension_values(DatabaseConfig.from_env(), field)
+    except (OSError, RuntimeError, SQLAlchemyError, ValueError):
+        return ()
 
 
 def _jsonable(value: Any) -> Any:
@@ -30,12 +63,15 @@ def _jsonable(value: Any) -> Any:
 class ApplicationService:
     """Thin application façade. It orchestrates existing services and stores display state."""
 
-    def __init__(self) -> None:
-        self.agent = AgentOrchestrator()
-        self.generator = SQLGenerator()
+    def __init__(self, history_path: Path | None = None) -> None:
+        store = MetadataStore(dimension_loader=_load_geographic_values)
+        self.agent = AgentOrchestrator(store=store)
+        self.generator = SQLGenerator(MetadataCatalog(store=store))
         self.execution = ExecutionManager()
         self.marketing = MarketingTools()
+        self.profile_metrics = ProfileMetrics(self.generator, self.execution, self.marketing.feature_builder)
         self.conversations: dict[str, list[dict[str, Any]]] = {}
+        self.chat_history = ChatHistory(history_path) if history_path is not None else None
         self.queries: dict[str, dict[str, Any]] = {}
         self.artifacts: dict[str, Any] = {}
         self.execution_results: dict[str, Any] = {}
@@ -54,9 +90,17 @@ class ApplicationService:
         except Exception:
             return "DEMO / DRY RUN"
 
-    def chat(self, message: str, conversation_id: str | None = None, execute: bool = False) -> dict[str, Any]:
+    def get_conversation(self, conversation_id: str) -> list[dict[str, Any]]:
+        if conversation_id in self.conversations:
+            return self.conversations[conversation_id]
+        return self.chat_history.read(conversation_id) if self.chat_history else []
+
+    def chat(
+        self, message: str, conversation_id: str | None = None, execute: bool = False, *, save_history: bool = False,
+    ) -> dict[str, Any]:
+        previous_id = conversation_id
         conversation_id = conversation_id or uuid4().hex
-        history = self.conversations.setdefault(conversation_id, [])
+        history = self.get_conversation(conversation_id) if previous_id else []
         prior = next((item for item in reversed(history) if item.get("query_plan")), None)
         context = {"previous_plan": prior["query_plan"], "parent_plan_id": prior["query_id"]} if prior else None
         started = perf_counter()
@@ -94,6 +138,12 @@ class ApplicationService:
                                 guardrail=executed.trace.validation, explain=executed.trace.explain_summary,
                                 result_validation=executed.trace.result_validation,
                             )
+                            error = executed.trace.error or {}
+                            if error.get("code") == "DB_EXPLAIN_COST_EXCEEDED":
+                                response.update(
+                                    message="查询预计扫描行数超过安全上限，已停止执行。",
+                                    execution_error=error,
+                                )
                             response["latency"].update(executed.trace.latency_breakdown_ms)
                         connection.close()
                 else:
@@ -102,13 +152,28 @@ class ApplicationService:
             except SQLGenerationError as exc:
                 response.update(status="guardrail_blocked", message=str(exc), guardrail={"allowed": False, "code": exc.code, "evidence": exc.evidence})
         response["latency"]["end_to_end_ms"] = round((perf_counter() - started) * 1000, 3)
+        if save_history and self.chat_history:
+            self.chat_history.append(conversation_id, message, response)
         history.append({"role": "user", "message": message})
         history.append({"role": "assistant", **response})
+        self.conversations[conversation_id] = history
         self.queries[state.query_id] = response
         return response
 
-    def customer_analysis(self, customer_id: str) -> dict[str, Any]:
-        if customer_id in self.customer_analyses:
+    def customer_analysis(
+        self, customer_id: str, *, start_date: date | None = None, end_date: date | None = None,
+    ) -> dict[str, Any]:
+        earliest, latest = self.profile_metrics.available_period()
+        if (start_date is None) != (end_date is None):
+            return {"status": "invalid_date_range", "message": "请选择统计开始和结束日期。"}
+        start, end = start_date or earliest, end_date or latest
+        if not earliest <= start <= end <= latest:
+            return {
+                "status": "invalid_date_range",
+                "message": f"请选择 {earliest} 至 {latest} 之间的日期，开始日期不能晚于结束日期。",
+            }
+        default_period = (start, end) == (earliest, latest)
+        if default_period and customer_id in self.customer_analyses:
             return self.customer_analyses[customer_id]
         if self.database_mode() != "REAL_DB":
             return {"status": "db_unavailable", "mode": self.database_mode(), "customer_id": customer_id, "message": "真实数据库未连接；不使用演示数据替代。"}
@@ -124,19 +189,28 @@ class ApplicationService:
         feature = next((item for item in features if item.customer_id == customer_id), None)
         if feature is None:
             return {"status": "not_found", "mode": response.get("mode"), "customer_id": customer_id, "message": "真实数据库中没有该客户安全结果。"}
+        connection = create_readonly_connection(DatabaseConfig.from_env())
+        try:
+            if not connection.capability_check().readonly_verified:
+                return {"status": "db_unavailable", "mode": "DEMO / DRY RUN", "message": "数据库账号未通过只读权限检查。"}
+            self.profile_metrics.collect(feature, artifact.query_plan, connection, start, end)
+        finally:
+            connection.close()
         analysis = self.marketing.analysis_service.analyze_customer(feature)
-        payload = {"status": "success", "mode": response.get("mode"), "query_id": query_id, **analysis}
-        self.customer_analyses[customer_id] = payload
+        payload = {"status": "success", "mode": response.get("mode"), "query_id": query_id,
+                   "profile_warnings": feature.warnings, **analysis}
+        if default_period and not feature.warnings:
+            self.customer_analyses[customer_id] = payload
         return payload
 
     @staticmethod
     def _assistant_message(state: Any) -> str:
         if state.status.value == "ready":
             return "查询计划已生成并通过语义校验。"
-        if state.status.value == "unsupported":
-            return "该请求超出当前受控数据与规则范围。"
         if state.clarification and state.clarification.questions:
             return state.clarification.questions[0].question
+        if state.status.value == "unsupported":
+            return "该请求超出当前受控数据与规则范围。"
         return "需要补充信息后才能安全执行。"
 
     def benchmark_summary(self) -> dict[str, Any]:
@@ -164,4 +238,4 @@ class ApplicationService:
         }
 
 
-service = ApplicationService()
+service = ApplicationService(history_path=ROOT / "chat_history.sqlite")

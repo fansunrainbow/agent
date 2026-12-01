@@ -76,7 +76,9 @@ class SQLGenerator:
             selected_columns=selected, source_tables=logical.source_tables,
         )
 
-    def _compile(self, plan: dict[str, Any], logical: LogicalPlan, params: ParameterBag) -> tuple[str, list[str], set[str]]:
+    def _compile(
+        self, plan: dict[str, Any], logical: LogicalPlan, params: ParameterBag, *, as_cohort: bool = False,
+    ) -> tuple[str, list[str], set[str]]:
         if logical.subject not in {"customer", "branch", "product"}:
             raise SQLGenerationError(
                 "SQL_UNSUPPORTED_COMBINATION",
@@ -84,6 +86,14 @@ class SQLGenerator:
                 logical.subject,
             )
         date_bounds = self._date_bounds(logical.time_range)
+        filter_metrics = {
+            node["target"] for node in self._walk_filters(plan.get("filters", [])) if node.get("type") == "metric"
+        } - set(logical.requested_metrics)
+        if (
+            logical.requested_metrics == ["holding_market_value"] and filter_metrics and plan.get("group_by")
+            and set(plan["group_by"]) <= {"product_primary_category", "product_secondary_category"}
+        ):
+            return self._compile_cohort_holdings(plan, logical, date_bounds, params, filter_metrics)
         if plan.get("intent") == "trend_analysis" and plan.get("group_by"):
             return self._compile_time_series(plan, logical, date_bounds, params)
         ctes: list[str] = []
@@ -97,6 +107,7 @@ class SQLGenerator:
         }
         metric_scoped_filters = self._metric_scoped_dimension_filters(plan, logical)
         metric_scoped_entities = self._metric_scoped_entity_filters(plan, logical)
+        quantified_fact_tables = self._quantified_fact_tables(plan)
         scoped_dimensions = relation_scoped_dimensions | {
             node["target"] for node in metric_scoped_filters
         }
@@ -183,10 +194,13 @@ class SQLGenerator:
                     node for node in metric_scoped_entities
                     if (self.catalog.entity_relation(node.get("target")) or {}).get("target_table")
                     == self._primary_metric_table(metric)
+                    and (self._primary_metric_table(metric) not in quantified_fact_tables
+                         or metric_id in quantified_fact_tables[self._primary_metric_table(metric)])
                 ]
                 cte, filtered = self._leaf_metric_cte(
                     metric_id, metric, date_bounds, params, metric_dimensions, scoped_for_metric,
                     scoped_entities_for_metric, bool(base_filter_nodes),
+                    period_end_snapshot=metric_id in quantified_fact_tables.get("dwd_cust_hold_d", set()),
                 )
                 ctes.append(cte)
                 time_filtered.update(filtered)
@@ -268,13 +282,55 @@ class SQLGenerator:
                 order_parts.append("pty_id ASC")
             lines.append("ORDER BY " + ", ".join(order_parts))
         limit = plan.get("limit")
-        if not aggregate_mode and not group_dims:
+        if not aggregate_mode and not group_dims and not as_cohort:
             limit = limit or int(self.cost_policy["default_detail_limit"])
         if limit:
             if limit > int(self.cost_policy["max_result_rows"]):
                 raise SQLGenerationError("LIMIT_EXCEEDED", "Query Plan limit 超过成本上限。", limit)
             lines.append("LIMIT " + params.add(limit))
+        if as_cohort:
+            lines[1] = "SELECT DISTINCT b.pty_id AS pty_id"
+            return lines[0] + ",\ncohort AS (\n" + "\n".join(lines[1:]) + "\n)", selected, time_filtered
         return "\n".join(lines), selected, time_filtered
+
+    def _compile_cohort_holdings(
+        self, plan: dict[str, Any], logical: LogicalPlan, bounds: tuple[str, str, int] | None,
+        params: ParameterBag, filter_metrics: set[str],
+    ) -> tuple[str, list[str], set[str]]:
+        if not bounds:
+            raise SQLGenerationError("METRIC_TIME_REQUIRED", "客群持仓分类必须有明确的统计期间。")
+        if plan.get("having") or plan.get("order_by"):
+            raise SQLGenerationError("SQL_UNSUPPORTED_COMBINATION", "客群持仓分类不支持额外的分组筛选或排序。")
+        metric_id = logical.requested_metrics[0]
+        metric = self.catalog.metrics[metric_id]
+        holdings = self._primary_metric_table(metric)
+        group_by = plan["group_by"]
+        cohort = {
+            **plan, "intent": "customer_selection", "metrics": sorted(filter_metrics),
+            "dimensions": [dimension for dimension in logical.dimensions if dimension not in group_by],
+            "group_by": [], "limit": None, "output": {**plan["output"], "mode": "detail"},
+        }
+        cohort_logical = self.logical_planner.build(cohort)
+        prefix, _, time_filtered = self._compile(cohort, cohort_logical, params, as_cohort=True)
+        fields = {dimension: self.catalog.dimensions[dimension]["source_field"] for dimension in group_by}
+        date_field = self.catalog.tables[holdings]["time"]["field"]
+        join = self._verified_join_condition(holdings, "h", "dim_product", "p")
+        select = [f"p.{field} AS {dimension}" for dimension, field in fields.items()]
+        select.append(f"{self._metric_expression(metric_id, metric, 'h', bounds, params)} AS {metric_id}")
+        sql = (
+            f"{prefix}\nSELECT {', '.join(select)}\n"
+            f"FROM {holdings} AS h JOIN dim_product AS p ON {join}\n"
+            f"WHERE h.{date_field} = {params.add(bounds[1])} "
+            "AND h.pty_id IN (SELECT cohort.pty_id FROM cohort)\n"
+            "GROUP BY " + ", ".join(f"p.{field}" for field in fields.values())
+        )
+        if plan.get("limit"):
+            if plan["limit"] > int(self.cost_policy["max_result_rows"]):
+                raise SQLGenerationError("LIMIT_EXCEEDED", "Query Plan limit 超过成本上限。", plan["limit"])
+            sql += "\nLIMIT " + params.add(plan["limit"])
+        time_filtered.add(holdings)
+        logical.source_tables = sorted(set(cohort_logical.source_tables) | {holdings, "dim_product"})
+        return sql, [*group_by, metric_id], time_filtered
 
     def _dimension_bindings(
         self,
@@ -286,6 +342,10 @@ class SQLGenerator:
     ) -> tuple[dict[str, dict[str, Any]], list[str], list[str], str | None]:
         excluded_dimensions = excluded_dimensions or set()
         needed = set(logical.dimensions) - excluded_dimensions
+        org_groups = {"branch", "parent_branch"}
+        named_org_groups = org_groups.issubset(plan.get("group_by", [])) and not any(
+            node.get("target") in org_groups for node in self._walk_filters(plan.get("filters", []))
+        )
         for node in self._walk_filters(plan.get("filters", [])):
             if node.get("type") == "dimension":
                 if node["target"] not in excluded_dimensions:
@@ -359,10 +419,24 @@ class SQLGenerator:
                     "SQL_UNSUPPORTED_COMBINATION",
                     f"维度 {dimension} 无法通过 verified join 转换到当前分析粒度。",
                 )
+            expression = f"{alias}.{source_field}"
+            if named_org_groups and dimension in org_groups and meta.get("display_field"):
+                expression = f"{alias}.{meta['display_field']}"
+            if meta.get("buckets"):
+                branches = []
+                for bucket in meta["buckets"]:
+                    conditions = []
+                    for condition in bucket["condition"].split(" AND "):
+                        comparison = re.fullmatch(r"([a-z_][a-z_0-9]*)\s*(<=|>=|<|>)\s*(\d+)", condition)
+                        if not comparison or comparison[1] != source_field:
+                            raise SQLGenerationError("INVALID_BUCKET", f"维度 {dimension} 分组边界无效。")
+                        conditions.append(f"{alias}.{source_field} {comparison[2]} {params.add(int(comparison[3]))}")
+                    branches.append(f"WHEN {' AND '.join(conditions)} THEN {params.add(bucket['label'])}")
+                expression = "CASE " + " ".join(branches) + " END"
             result[dimension] = {
                 "source_table": source_table,
                 "source_field": source_field,
-                "expression": f"{alias}.{source_field}",
+                "expression": expression,
                 "route": route,
             }
             logical.source_tables = sorted(set(logical.source_tables) | set(route))
@@ -381,20 +455,23 @@ class SQLGenerator:
             if (
                 relation_node.get("type") != "entity"
                 or relation_node.get("operator") not in {"exists", "not_exists"}
-                or relation_node.get("value") is not None
             ):
                 continue
             relation = self.catalog.entity_relation(relation_node.get("target"))
             if not relation:
                 continue
             target_table = relation.get("target_table")
+            if relation_node.get("value") is not None and relation.get("time_scope") != "period_end":
+                continue
             scoped = []
             for dimension_node in dimensions:
                 if id(dimension_node) in used:
                     continue
                 meta = self.catalog.dimensions.get(dimension_node.get("target"), {})
-                if (
-                    meta.get("source_table")
+                local_field = any(field.startswith(f"{target_table}.") for field in meta.get("source_fields", []))
+                if (local_field and relation.get("time_scope") == "period_end") or (
+                    relation_node.get("value") is None
+                    and meta.get("source_table")
                     and meta.get("source_table") != "ads_cust_info_d"
                     and self.catalog.verified_join(target_table, meta["source_table"])
                 ):
@@ -431,6 +508,20 @@ class SQLGenerator:
                 result.append(node)
         return result
 
+    def _quantified_fact_tables(self, plan: dict[str, Any]) -> dict[str, set[str]]:
+        tables: dict[str, set[str]] = {}
+        for node in plan.get("filters", []):
+            metric_id = node.get("target")
+            if node.get("type") != "metric" or node.get("operator") not in {"gt", "gte"}:
+                continue
+            value = node.get("value")
+            if not isinstance(value, (int, float)) or value < 0 or (value == 0 and node["operator"] == "gte"):
+                continue
+            table = self._primary_metric_table(self.catalog.metrics.get(metric_id, {}))
+            if table:
+                tables.setdefault(table, set()).add(metric_id)
+        return tables
+
     def _metric_scoped_entity_filters(
         self, plan: dict[str, Any], logical: LogicalPlan,
     ) -> list[dict[str, Any]]:
@@ -441,10 +532,12 @@ class SQLGenerator:
         EXISTS test.  It is deliberately limited to non-derived, ungrouped
         metric queries whose requested metrics all share the relation fact.
         """
-        if plan.get("intent") != "metric_query" or plan.get("group_by") or not logical.requested_metrics:
+        if plan.get("group_by") or not logical.requested_metrics:
             return []
         requested = [self.catalog.metrics.get(item, {}) for item in logical.requested_metrics]
-        if any(metric.get("derived_from") for metric in requested):
+        quantified = self._quantified_fact_tables(plan)
+        homogeneous = plan.get("intent") == "metric_query" and not any(metric.get("derived_from") for metric in requested)
+        if not homogeneous and not quantified:
             return []
         primary_tables = {self._primary_metric_table(metric) for metric in requested}
         result = []
@@ -455,9 +548,16 @@ class SQLGenerator:
             ):
                 continue
             relation = self.catalog.entity_relation(node.get("target"))
-            if relation and primary_tables == {relation.get("target_table")}:
+            if relation and (
+                (homogeneous and primary_tables == {relation.get("target_table")})
+                or relation.get("target_table") in quantified
+            ):
                 result.append(node)
-        return result
+        return [
+            node for node in result
+            if sum(self.catalog.entity_relation(other["target"])["target_table"] ==
+                   self.catalog.entity_relation(node["target"])["target_table"] for other in result) == 1
+        ]
 
     def _relation_dimension_predicate(
         self,
@@ -478,14 +578,19 @@ class SQLGenerator:
         aliases: dict[str, str] = {table: "e"}
         joins: list[str] = []
         clauses = [f"e.{key} = b.pty_id"]
+        if relation_node.get("value") is not None:
+            clauses.append(self._operator(f"e.{relation['entity_field']}", "eq", relation_node["value"], params))
         for index, node in enumerate(dimension_nodes, 1):
             meta = self.catalog.dimensions[node["target"]]
-            dimension_table = meta["source_table"]
-            alias = aliases.get(dimension_table)
+            local_field = next(
+                (field.split(".", 1)[1] for field in meta.get("source_fields", []) if field.startswith(f"{table}.")),
+                None,
+            )
+            dimension_table = table if local_field else meta["source_table"]
             storage_value = self.catalog.storage_value(node["target"], node.get("value"))
             if dimension_table == table:
                 clauses.append(self._operator(
-                    f"e.{meta['source_field']}", node.get("operator"), storage_value, params,
+                    f"e.{local_field or meta['source_field']}", node.get("operator"), storage_value, params,
                 ))
             else:
                 join = self.catalog.verified_join(table, dimension_table)
@@ -512,7 +617,11 @@ class SQLGenerator:
                 )
             logical.source_tables = sorted(set(logical.source_tables) | {dimension_table})
         time_field = self.catalog.tables.get(table, {}).get("time", {}).get("field")
-        if bounds and time_field:
+        if relation.get("time_scope") == "period_end":
+            if not bounds or not time_field:
+                raise SQLGenerationError("METRIC_TIME_REQUIRED", "期末持仓必须有明确的统计期间。")
+            clauses.append(f"e.{time_field} = {params.add(bounds[1])}")
+        elif bounds and time_field:
             clauses.append(f"e.{time_field} BETWEEN {params.add(bounds[0])} AND {params.add(bounds[1])}")
         prefix = "NOT EXISTS" if relation_node.get("operator") == "not_exists" else "EXISTS"
         join_sql = (" " + " ".join(joins)) if joins else ""
@@ -554,6 +663,8 @@ class SQLGenerator:
         scoped_dimension_filters: list[dict[str, Any]] | None = None,
         scoped_entity_filters: list[dict[str, Any]] | None = None,
         restrict_to_base_entities: bool = False,
+        *,
+        period_end_snapshot: bool = False,
     ) -> tuple[str, set[str]]:
         product_dimensions = product_dimensions or {}
         scoped_dimension_filters = scoped_dimension_filters or []
@@ -586,7 +697,13 @@ class SQLGenerator:
         time_filtered: set[str] = set()
         time_meta = self.catalog.tables[primary].get("time", {})
         semantics = str(metric.get("time_semantics", ""))
-        if bounds and time_meta.get("field") and semantics in {"snapshot", "daily_snapshot", "period_start", "period_end"}:
+        if bounds and time_meta.get("field") and (
+            bounds[0] == bounds[1] or period_end_snapshot and scoped_entity_filters
+        ):
+            where.append(f"{alias}.{time_meta['field']} = {params.add(bounds[1])}")
+            if primary in self.catalog.fact_tables():
+                time_filtered.add(primary)
+        elif bounds and time_meta.get("field") and semantics in {"snapshot", "daily_snapshot", "period_start", "period_end"}:
             start, end, _ = bounds
             selector = "MIN" if semantics == "period_start" else "MAX"
             effective = f"effective_{metric_id}"
@@ -600,6 +717,11 @@ class SQLGenerator:
         elif bounds and time_meta.get("field"):
             start, end, _ = bounds
             where.append(f"{alias}.{time_meta['field']} BETWEEN {params.add(start)} AND {params.add(end)}")
+            if primary in self.catalog.fact_tables():
+                time_filtered.add(primary)
+        elif time_meta.get("field") and (metric.get("period_semantics") or {}).get("point_in_time") == "latest":
+            field = time_meta["field"]
+            where.append(f"{alias}.{field} = (SELECT MAX(snapshot.{field}) FROM {primary} AS snapshot)")
             if primary in self.catalog.fact_tables():
                 time_filtered.add(primary)
         for index, node in enumerate(scoped_dimension_filters, 1):
@@ -740,7 +862,11 @@ class SQLGenerator:
         if unknown:
             raise SQLGenerationError("DERIVED_EXPRESSION_UNKNOWN_IDENTIFIER", f"派生指标 {metric_id} 引用了未声明依赖。", sorted(unknown))
         for dependency in sorted(dependencies, key=len, reverse=True):
-            expression = re.sub(rf"\b{re.escape(dependency)}\b", f"m_{dependency}.{dependency}", expression)
+            reference = f"m_{dependency}.{dependency}"
+            if (metric.get("null_policy") == "treat_missing_flow_as_zero"
+                    and self.catalog.metrics[dependency].get("domain") == "fund_flow"):
+                reference = f"COALESCE({reference}, 0)"
+            expression = re.sub(rf"\b{re.escape(dependency)}\b", reference, expression)
         first = dependencies[0]
         dimension_select = [f"m_{first}.{dimension} AS {dimension}" for dimension in product_dimensions]
         select_items = [f"m_{first}.pty_id AS pty_id", *dimension_select, f"{' '.join(expression.split())} AS {metric_id}"]
@@ -829,7 +955,11 @@ class SQLGenerator:
             comparison = "eq" if operator in {"exists", "not_exists"} else operator
             clauses.append(self._operator(f"e.{relation['entity_field']}", comparison, value, params))
         time_field = self.catalog.tables.get(table, {}).get("time", {}).get("field")
-        if bounds and time_field:
+        if relation.get("time_scope") == "period_end":
+            if not bounds or not time_field:
+                raise SQLGenerationError("METRIC_TIME_REQUIRED", "期末持仓必须有明确的统计期间。")
+            clauses.append(f"e.{time_field} = {params.add(bounds[1])}")
+        elif bounds and time_field:
             clauses.append(f"e.{time_field} BETWEEN {params.add(bounds[0])} AND {params.add(bounds[1])}")
         prefix = "NOT EXISTS" if operator == "not_exists" else "EXISTS"
         return f"{prefix} (SELECT e.{key} FROM {table} AS e WHERE " + " AND ".join(clauses) + ")"

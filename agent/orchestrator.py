@@ -12,8 +12,10 @@ from agent.planner import Planner
 from agent.repair import RepairEngine
 from agent.services.audit_logger import JsonlAuditLogger
 from agent.services.concept_expander import ConceptExpander
+from agent.services.context_manager import ContextManager
 from agent.services.entity_resolver import EntityResolver
 from agent.services.metadata_store import MetadataStore
+from agent.services.query_text import normalize_query_text
 from agent.services.semantic_retriever import SemanticRetriever
 from agent.tool_router import ToolRouter
 from scripts.validate_query_plan import load_registries, validate_plan_data
@@ -175,13 +177,23 @@ class AgentOrchestrator:
     def run(self, user_query: str, conversation_context: dict[str, Any] | None = None) -> AgentState:
         started = perf_counter()
         context = deepcopy(conversation_context) if conversation_context else {}
+        query = normalize_query_text(user_query) or user_query
+        previous = context.get("previous_plan")
+        if isinstance(previous, dict) and not ContextManager.uses_previous_plan(query, previous):
+            context.pop("previous_plan")
+            context["plan_patch"] = {
+                "operation": "reset",
+                "parent_plan_id": context.pop("parent_plan_id", None) or "previous_plan",
+                "patch_operation": [], "patch_target": [], "changes": [],
+                "status_before": previous.get("status"),
+            }
         previous_time = (context.get("previous_plan") or {}).get("time_range")
         if "reference_date" not in context and isinstance(previous_time, dict):
             reference_period = previous_time.get("period") if isinstance(previous_time.get("period"), dict) else previous_time
             reference_year = reference_period.get("year")
             if isinstance(reference_year, int):
                 context["reference_date"] = f"{reference_year:04d}-01-01"
-        state = AgentState(user_query=user_query, conversation_context=context)
+        state = AgentState(user_query=query, conversation_context=context)
         try:
             self.retriever.retrieve(state)
             self.concept_expander.expand(state)
@@ -203,7 +215,7 @@ class AgentOrchestrator:
                 )
                 state.clarification_needed = state.clarification.needed
                 state.status = AgentStatus.NEEDS_CLARIFICATION if state.clarification_needed else AgentStatus.ERROR
-                return self._finish(state, started)
+                return self._finish(state, started, user_query)
 
             state.query_plan = self._serialize_plan(planned.plan)
             validation = validate_plan_data(state.query_plan, self.registries, source=f"agent:{state.query_id}")
@@ -270,13 +282,14 @@ class AgentOrchestrator:
                 )
                 state.clarification_needed = state.clarification.needed
                 state.status = AgentStatus.UNSUPPORTED if state.clarification.unsupported else AgentStatus.NEEDS_CLARIFICATION
-            return self._finish(state, started)
+            return self._finish(state, started, user_query)
         except Exception as exc:
             state.status = AgentStatus.ERROR
             state.add_trace("orchestrator", "failed", output_summary={"error_type": type(exc).__name__, "message": str(exc)})
-            return self._finish(state, started)
+            return self._finish(state, started, user_query)
 
-    def _finish(self, state: AgentState, started: float) -> AgentState:
+    def _finish(self, state: AgentState, started: float, original_query: str) -> AgentState:
+        state.user_query = original_query
         state.latency_ms = round((perf_counter() - started) * 1000, 3)
         state.add_trace("finish", state.status.value, output_summary={"latency_ms": state.latency_ms})
         if self.logger:

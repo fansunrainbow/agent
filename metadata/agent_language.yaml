@@ -15,6 +15,7 @@ intent_markers:
     - 按
     - 分组
     - 分布
+    - 分析统计
   ranking:
     - 排名
     - 最高
@@ -89,6 +90,11 @@ output_markers:
     - 客户数
     - 人数
 
+holding_product_breakdown:
+  pattern: '(?:持有|持仓)的?产品[^，。；]{0,12}(?:大类|一级分类|产品类别|二级分类)'
+  measure: holding_market_value
+  group_by: [product_primary_category, product_secondary_category]
+
 metric_hints:
   customer_count:
     subject_markers:
@@ -100,6 +106,7 @@ metric_hints:
       - 客户数
       - 人数
       - 分布
+      - 分析统计
 
 dynamic_dimension_values:
   city:

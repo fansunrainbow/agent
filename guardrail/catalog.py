@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-import csv
 from typing import Any
 
 import yaml
+
+from agent.services.metadata_store import MetadataStore
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,9 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 class MetadataCatalog:
     """Read-only view over Stage 1-4 registries used by Stage 6."""
 
-    def __init__(self, root: Path = ROOT):
+    def __init__(self, root: Path = ROOT, store: MetadataStore | None = None):
         self.root = root
         self.metadata_dir = root / "metadata"
+        self.store = store or MetadataStore(root)
         self.metrics = self._load("metrics.yaml").get("metrics", {})
         self.dimensions = self._load("dimensions.yaml").get("dimensions", {})
         self.tables = self._load("tables.yaml").get("tables", {})
@@ -91,20 +93,13 @@ class MetadataCatalog:
         semantic = mapping.get("semantic_values", {}) or {}
         if text in semantic:
             return semantic[text]
-        dimension = self.dimensions.get(dimension_id, {})
         dynamic = (self.language.get("dynamic_dimension_values", {}) or {}).get(dimension_id, {})
-        table, field = dimension.get("source_table"), dimension.get("source_field")
-        if dynamic and table and field:
-            candidates = sorted(self.root.glob(f"{table}_*.csv"))
-            if candidates:
-                with candidates[-1].open("r", encoding="utf-8-sig", newline="") as handle:
-                    for row in csv.DictReader(handle):
-                        raw = str(row.get(field, ""))
-                        canonical = raw
-                        for suffix in dynamic.get("strip_suffixes", []):
-                            if canonical.endswith(suffix) and len(canonical) > len(suffix):
-                                canonical = canonical[:-len(suffix)]
-                                break
-                        if text in {raw, canonical}:
-                            return raw
+        if dynamic:
+            values, _ = self.store.dimension_values(dimension_id)
+            if text in values:
+                return text
+            for suffix in dynamic.get("strip_suffixes", []):
+                candidate = text + suffix
+                if candidate in values:
+                    return candidate
         return value

@@ -67,15 +67,8 @@ class DimensionTool:
                     })
 
         for dimension_id, lookup_config in self.dynamic_values.items():
-            definition = self.dimensions.get(dimension_id, {})
-            table = definition.get("source_table")
-            field = definition.get("source_field")
-            if not table or not field:
-                continue
-            unique_values = {row.get(field, "") for row in self.store.csv_rows(table)}
-            for raw_value in unique_values:
-                if not raw_value:
-                    continue
+            values, source = self.store.dimension_values(dimension_id)
+            for raw_value in values:
                 canonical = raw_value
                 for suffix in lookup_config.get("strip_suffixes", []):
                     if canonical.endswith(suffix) and len(canonical) > len(suffix):
@@ -87,7 +80,7 @@ class DimensionTool:
                         "value": canonical,
                         "raw_value": raw_value,
                         "matched_surface": canonical,
-                        "source": str(self.store.csv_path_for_table(table)),
+                        "source": source,
                     })
 
         unique: dict[tuple[str, str], dict[str, Any]] = {}

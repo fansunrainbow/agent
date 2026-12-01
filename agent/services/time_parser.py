@@ -16,6 +16,7 @@ class TimeParser:
         "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6,
         "七": 7, "八": 8, "九": 9, "十": 10,
     }
+    _EXPLICIT_YEAR = re.compile(r"(?<!\d)(20\d{2}|2100|\d{2})\s*年")
 
     def __init__(self, store: MetadataStore | None = None):
         self.store = store or MetadataStore()
@@ -57,7 +58,10 @@ class TimeParser:
             patch_action="CHANGE_TIME_RANGE",
         )
 
-    def _ambiguous(self, condition_id: str, surface: str, reason: str, question: str) -> GroundedCondition:
+    def _ambiguous(
+        self, condition_id: str, surface: str, reason: str, question: str,
+        candidates: list[dict[str, Any]] | None = None,
+    ) -> GroundedCondition:
         return GroundedCondition(
             condition_id=condition_id,
             original_surface=surface,
@@ -67,6 +71,7 @@ class TimeParser:
             status="ambiguous",
             reason=reason,
             question=question,
+            candidates=candidates or [],
         )
 
     def parse(
@@ -75,6 +80,23 @@ class TimeParser:
         condition_id: str = "c1",
         context: dict[str, Any] | None = None,
     ) -> GroundedCondition | None:
+        year_reply = re.fullmatch(r"(?:(20\d{2}|2100)\s*年?|(\d{2})\s*年)[。！？!?\s]*", query)
+        if year_reply:
+            previous = (context or {}).get("previous_plan") or {}
+            pending_periods = [
+                candidate for item in previous.get("ambiguities", []) if item.get("type") == "time"
+                for candidate in item.get("candidates", [])
+                if isinstance(candidate, dict) and candidate.get("needs") == "year"
+                and isinstance(candidate.get("period"), dict)
+            ]
+            if len(pending_periods) == 1:
+                pending = pending_periods[0]
+                period = {**pending["period"], "year": self._year(year_reply[1] or year_reply[2])}
+                value = {"type": pending["wrapper"], "period": period} if pending.get("wrapper") else period
+                return self._resolved(condition_id, query, value)
+
+        explicit_years = {self._year(match[1]) for match in self._EXPLICIT_YEAR.finditer(query)}
+
         # Explicit date ranges have priority over their component dates/months.
         range_pattern = re.compile(
             r"(?P<y1>\d{2,4})[年/-](?P<m1>1[0-2]|0?[1-9])[月/-](?P<d1>3[01]|[12]\d|0?[1-9])日?"
@@ -130,25 +152,30 @@ class TimeParser:
             return self._resolved(condition_id, absolute.group(0), {"type": "absolute_date", "date": value})
 
         quarter = re.search(
-            r"(?:(?P<year>\d{2,4})年?)?(?:[Qq](?P<q1>[1-4])|第?(?P<q2>[一二三四1-4])季度)",
+            r"(?:(?P<year>\d{2,4})\s*年?\s*)?"
+            r"(?:[Qq]\s*(?P<q1>[1-4])|第?\s*(?P<q2>[一二三四1-4])\s*季度)",
             query,
         )
         if quarter:
             raw_q = quarter.group("q1") or quarter.group("q2")
             q = self._CN_NUMBERS.get(raw_q, int(raw_q) if raw_q.isdigit() else 0)
-            if quarter.group("year"):
-                period: dict[str, Any] = {"type": "quarter", "year": self._year(quarter.group("year")), "quarter": q}
-            else:
-                reference = self._reference_date(context)
-                if reference is None:
-                    return self._ambiguous(
-                        condition_id, quarter.group(0), "季度表达缺少年份，且上下文没有可靠参考日期。",
-                        "请补充季度对应的年份，例如“2026年Q1”。",
-                    )
-                period = {"type": "quarter", "year": reference.year, "quarter": q}
             wrapper = "end_of_period" if re.search(r"(?:末|期末)", query[quarter.start():quarter.end() + 3]) else (
                 "start_of_period" if re.search(r"(?:初|期初)", query[quarter.start():quarter.end() + 3]) else None
             )
+            period: dict[str, Any] = {"type": "quarter", "quarter": q}
+            if quarter.group("year"):
+                period["year"] = self._year(quarter.group("year"))
+            elif len(explicit_years) == 1:
+                period["year"] = next(iter(explicit_years))
+            else:
+                reference = self._reference_date(context) if not explicit_years else None
+                if reference is None:
+                    return self._ambiguous(
+                        condition_id, quarter.group(0), "季度缺少可唯一关联的年份。",
+                        f"已识别到 Q{q}。请补充年份，例如“2026年”。",
+                        [{"needs": "year", "period": period, "wrapper": wrapper}],
+                    )
+                period["year"] = reference.year
             value = {"type": wrapper, "period": period} if wrapper else period
             return self._resolved(condition_id, quarter.group(0), value)
 
@@ -156,12 +183,15 @@ class TimeParser:
         if month:
             if month.group("year"):
                 year = self._year(month.group("year"))
+            elif len(explicit_years) == 1:
+                year = next(iter(explicit_years))
             else:
-                reference = self._reference_date(context)
+                reference = self._reference_date(context) if not explicit_years else None
                 if reference is None:
                     return self._ambiguous(
                         condition_id, month.group(0), "月份表达缺少年份，且上下文没有可靠参考日期。",
                         "请补充月份对应的年份，例如“2026年3月”。",
+                        [{"needs": "year", "period": {"type": "month", "month": int(month.group("month"))}}],
                     )
                 year = reference.year
             return self._resolved(condition_id, month.group(0), {"type": "month", "year": year, "month": int(month.group("month"))})
