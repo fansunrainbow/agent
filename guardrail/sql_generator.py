@@ -164,6 +164,9 @@ class SQLGenerator:
             key: value for key, value in dimension_bindings.items()
             if value["source_table"] == "dim_product"
         }
+        shared_snapshots = self._shared_snapshot_sources(logical, date_bounds, params, ctes) if (
+            date_bounds and not product_dimensions and not metric_scoped_entities and not metric_scoped_filters
+        ) else {}
 
         built: set[str] = set()
         for metric_id in logical.metric_order:
@@ -199,8 +202,9 @@ class SQLGenerator:
                 ]
                 cte, filtered = self._leaf_metric_cte(
                     metric_id, metric, date_bounds, params, metric_dimensions, scoped_for_metric,
-                    scoped_entities_for_metric, bool(base_filter_nodes),
+                    scoped_entities_for_metric, bool(base_filter_nodes or base_entity_dimension_nodes),
                     period_end_snapshot=metric_id in quantified_fact_tables.get("dwd_cust_hold_d", set()),
+                    snapshot_source=shared_snapshots.get(metric_id),
                 )
                 ctes.append(cte)
                 time_filtered.update(filtered)
@@ -248,8 +252,8 @@ class SQLGenerator:
             id(node) for node in base_entity_dimension_nodes
         }
         where_parts = [
-            self._relation_dimension_predicate(relation, dimensions, params, date_bounds, logical)
-            for relation, dimensions in scoped_relations
+            self._relation_dimension_predicate(relation, dimensions, params, date_bounds, logical, ctes, index)
+            for index, (relation, dimensions) in enumerate(scoped_relations, 1)
         ]
         remaining_nodes = [node for node in where_nodes if id(node) not in consumed]
         remaining_sql = self._compile_filter_list(remaining_nodes, dimension_fields, requested, params, date_bounds)
@@ -263,8 +267,19 @@ class SQLGenerator:
                     if relation and relation.get("target_table") in self.catalog.fact_tables():
                         time_filtered.add(relation["target_table"])
         having_sql = self._compile_filter_list(plan.get("having", []), dimension_fields, requested, params, date_bounds, having=True)
-        lines = ["WITH " + ",\n".join(ctes), "SELECT " + ", ".join(select_sql), "FROM base_entities AS b"]
-        lines.extend(main_joins)
+        independent_aggregates = (
+            aggregate_mode and not as_cohort and len(requested) > 1 and not group_dims and not where_sql
+            and not having_sql and not product_dimensions and not plan.get("order_by")
+        )
+        if independent_aggregates:
+            # Keep independently aggregated facts from multiplying estimates at one outer join.
+            projections = [
+                f"(SELECT {self._outer_metric(metric, True)} FROM base_entities AS b {join}) AS {metric}"
+                for metric, join in zip(requested, main_joins)
+            ]
+            lines = ["WITH " + ",\n".join(ctes), "SELECT " + ", ".join(projections)]
+        else:
+            lines = ["WITH " + ",\n".join(ctes), "SELECT " + ", ".join(select_sql), "FROM base_entities AS b", *main_joins]
         if where_sql:
             lines.append("WHERE " + where_sql)
         if group_dims:
@@ -566,6 +581,8 @@ class SQLGenerator:
         params: ParameterBag,
         bounds: tuple[str, str, int] | None,
         logical: LogicalPlan,
+        ctes: list[str],
+        relation_index: int,
     ) -> str:
         relation = self.catalog.entity_relation(relation_node.get("target"))
         if not relation or relation.get("grain_strategy") != "correlated_exists":
@@ -575,9 +592,10 @@ class SQLGenerator:
             )
         table = relation["target_table"]
         key = relation["correlation_key"]
-        aliases: dict[str, str] = {table: "e"}
-        joins: list[str] = []
-        clauses = [f"e.{key} = b.pty_id"]
+        clauses = []
+        related_filters = []
+        fact_keys = {key}
+        scope = f"scoped_relation_{relation_index}"
         if relation_node.get("value") is not None:
             clauses.append(self._operator(f"e.{relation['entity_field']}", "eq", relation_node["value"], params))
         for index, node in enumerate(dimension_nodes, 1):
@@ -611,9 +629,14 @@ class SQLGenerator:
                 predicate = self._operator(
                     f"{alias}.{meta['source_field']}", node.get("operator"), storage_value, params,
                 )
-                clauses.append(
-                    f"e.{fact_key} IN (SELECT DISTINCT {alias}.{dimension_key} "
+                dimension_scope = f"{scope}_dimension_{index}"
+                ctes.append(
+                    f"{dimension_scope} AS (SELECT DISTINCT {alias}.{dimension_key} "
                     f"FROM {dimension_table} AS {alias} WHERE {predicate})"
+                )
+                fact_keys.add(fact_key)
+                related_filters.append(
+                    f"r.{fact_key} IN (SELECT {alias}.{dimension_key} FROM {dimension_scope} AS {alias})"
                 )
             logical.source_tables = sorted(set(logical.source_tables) | {dimension_table})
         time_field = self.catalog.tables.get(table, {}).get("time", {}).get("field")
@@ -624,8 +647,14 @@ class SQLGenerator:
         elif bounds and time_field:
             clauses.append(f"e.{time_field} BETWEEN {params.add(bounds[0])} AND {params.add(bounds[1])}")
         prefix = "NOT EXISTS" if relation_node.get("operator") == "not_exists" else "EXISTS"
-        join_sql = (" " + " ".join(joins)) if joins else ""
-        return f"{prefix} (SELECT e.{key} FROM {table} AS e{join_sql} WHERE " + " AND ".join(clauses) + ")"
+        if not related_filters:
+            return f"{prefix} (SELECT e.{key} FROM {table} AS e WHERE " + " AND ".join([f"e.{key} = b.pty_id", *clauses]) + ")"
+
+        # Materialize distinct matches on both sides before MySQL plans the semi/anti join.
+        clauses.append(f"e.{key} IN (SELECT scoped_base.pty_id FROM base_entities AS scoped_base)")
+        columns = ", ".join(f"e.{field}" for field in sorted(fact_keys))
+        ctes.append(f"{scope} AS (SELECT DISTINCT {columns} FROM {table} AS e WHERE " + " AND ".join(clauses) + ")")
+        return f"{prefix} (SELECT r.{key} FROM {scope} AS r WHERE " + " AND ".join([f"r.{key} = b.pty_id", *related_filters]) + ")"
 
     def _verified_join_condition(self, left_table: str, left_alias: str, right_table: str, right_alias: str) -> str:
         join = self.catalog.verified_join(left_table, right_table)
@@ -653,6 +682,40 @@ class SQLGenerator:
         aggregation = metric.get("aggregation") or {}
         return str(aggregation.get("outer", "")).lower() == "count_distinct"
 
+    def _shared_snapshot_sources(
+        self, logical: LogicalPlan, bounds: tuple[str, str, int], params: ParameterBag, ctes: list[str],
+    ) -> dict[str, str]:
+        if bounds[0] == bounds[1]:
+            return {}
+        grouped: dict[str, list[str]] = {}
+        for metric_id in logical.metric_order:
+            metric = self.catalog.metrics[metric_id]
+            table = self._primary_metric_table(metric)
+            if table and metric.get("time_semantics") == "daily_snapshot" and not metric.get("derived_from"):
+                grouped.setdefault(table, []).append(metric_id)
+        sources = {}
+        for table, metrics in grouped.items():
+            field = self.catalog.tables[table].get("time", {}).get("field")
+            if len(metrics) < 2 or not field:
+                continue
+            columns = self.catalog.table_columns(table)
+            projection = {"pty_id", field}
+            for metric_id in metrics:
+                projection.update(
+                    column for source in self.catalog.metrics[metric_id].get("source_fields", [])
+                    if (column := source.rsplit(".", 1)[-1]) in columns
+                )
+            source = f"dated_{table}"
+            alias = f"source_{table}"
+            fields = ", ".join(f"{alias}.{column}" for column in sorted(projection))
+            # Find the latest available date before filtering customers or products.
+            ctes.append(
+                f"{source} AS (SELECT {fields}, MAX({alias}.{field}) OVER () AS snapshot_date "
+                f"FROM {table} AS {alias} WHERE {alias}.{field} BETWEEN {params.add(bounds[0])} AND {params.add(bounds[1])})"
+            )
+            sources.update(dict.fromkeys(metrics, source))
+        return sources
+
     def _leaf_metric_cte(
         self,
         metric_id: str,
@@ -665,6 +728,7 @@ class SQLGenerator:
         restrict_to_base_entities: bool = False,
         *,
         period_end_snapshot: bool = False,
+        snapshot_source: str | None = None,
     ) -> tuple[str, set[str]]:
         product_dimensions = product_dimensions or {}
         scoped_dimension_filters = scoped_dimension_filters or []
@@ -697,7 +761,10 @@ class SQLGenerator:
         time_filtered: set[str] = set()
         time_meta = self.catalog.tables[primary].get("time", {})
         semantics = str(metric.get("time_semantics", ""))
-        if bounds and time_meta.get("field") and (
+        if snapshot_source:
+            where.append(f"{alias}.{time_meta['field']} = {alias}.snapshot_date")
+            time_filtered.add(primary)
+        elif bounds and time_meta.get("field") and (
             bounds[0] == bounds[1] or period_end_snapshot and scoped_entity_filters
         ):
             where.append(f"{alias}.{time_meta['field']} = {params.add(bounds[1])}")
@@ -793,7 +860,7 @@ class SQLGenerator:
             for dimension, binding in product_dimensions.items()
         ]
         select_items = [f"{alias}.pty_id AS pty_id", *dimension_select, f"{expression} AS {metric_id}"]
-        sql = [f"metric_{metric_id} AS (", f"  SELECT {', '.join(select_items)}", f"  FROM {primary} AS {alias}"]
+        sql = [f"metric_{metric_id} AS (", f"  SELECT {', '.join(select_items)}", f"  FROM {snapshot_source or primary} AS {alias}"]
         sql.extend("  " + item for item in joins)
         if where:
             sql.append("  WHERE " + " AND ".join(where))
@@ -858,6 +925,7 @@ class SQLGenerator:
     ) -> str:
         product_dimensions = product_dimensions or {}
         expression = (metric.get("expression") or "").strip()
+        zero_absent_category = metric.get("null_policy") == "absent_category_is_zero_when_total_exists"
         unknown = set(self.IDENTIFIER.findall(expression)) - set(dependencies) - {"NULLIF"}
         if unknown:
             raise SQLGenerationError("DERIVED_EXPRESSION_UNKNOWN_IDENTIFIER", f"派生指标 {metric_id} 引用了未声明依赖。", sorted(unknown))
@@ -866,12 +934,14 @@ class SQLGenerator:
             if (metric.get("null_policy") == "treat_missing_flow_as_zero"
                     and self.catalog.metrics[dependency].get("domain") == "fund_flow"):
                 reference = f"COALESCE({reference}, 0)"
+            elif zero_absent_category and dependency == dependencies[0]:
+                reference = f"COALESCE({reference}, 0)"
             expression = re.sub(rf"\b{re.escape(dependency)}\b", reference, expression)
-        first = dependencies[0]
+        first, *joined = reversed(dependencies) if zero_absent_category else dependencies
         dimension_select = [f"m_{first}.{dimension} AS {dimension}" for dimension in product_dimensions]
         select_items = [f"m_{first}.pty_id AS pty_id", *dimension_select, f"{' '.join(expression.split())} AS {metric_id}"]
         lines = [f"metric_{metric_id} AS (", f"  SELECT {', '.join(select_items)}", f"  FROM metric_{first} AS m_{first}"]
-        for dependency in dependencies[1:]:
+        for dependency in joined:
             conditions = [f"m_{first}.pty_id = m_{dependency}.pty_id"]
             conditions.extend(f"m_{first}.{dimension} = m_{dependency}.{dimension}" for dimension in product_dimensions)
             lines.append(f"  LEFT JOIN metric_{dependency} AS m_{dependency} ON " + " AND ".join(conditions))

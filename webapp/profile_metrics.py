@@ -56,8 +56,11 @@ class ProfileMetrics:
         self._derive(feature, "asset_change", ("period_end_asset", "period_start_asset"), lambda end, start: end - start)
         self._derive(feature, "asset_change_rate", ("asset_change", "period_start_asset"), self._divide)
         for metric in _ALLOCATION_METRICS:
-            dependencies = tuple(self.generator.catalog.metrics[metric]["derived_from"])
-            self._derive(feature, metric, dependencies, self._allocation_ratio)
+            definition = self.generator.catalog.metrics[metric]
+            self._derive(
+                feature, metric, tuple(definition["derived_from"]), self._allocation_ratio,
+                zero_absent_category=definition.get("null_policy") == "absent_category_is_zero_when_total_exists",
+            )
 
     def _collect_batch(self, feature, base_plan, metrics, time_range, connection) -> None:
         plan = {
@@ -91,13 +94,16 @@ class ProfileMetrics:
         return ratio if ratio is not None and 0 <= ratio <= 1 else None
 
     @staticmethod
-    def _derive(feature, metric, dependencies, calculate) -> None:
+    def _derive(feature, metric, dependencies, calculate, *, zero_absent_category=False) -> None:
         inputs = [feature.get(dependency) for dependency in dependencies]
         if any(item is None for item in inputs):
             return
         first = inputs[0]
         usable = all(item.usable and item.time_range == first.time_range for item in inputs)
-        value = calculate(*(item.value for item in inputs)) if usable else None
+        if zero_absent_category and first.missing_state == "no_record" and inputs[1].usable and first.time_range == inputs[1].time_range:
+            value = calculate(0, inputs[1].value)
+        else:
+            value = calculate(*(item.value for item in inputs)) if usable else None
         if value is not None and not math.isfinite(value):
             value = None
         feature.features[metric] = FeatureValue(

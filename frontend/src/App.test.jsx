@@ -54,50 +54,36 @@ describe('Stage 9 acceptance surfaces',()=>{
     expect(screen.getByRole('status')).toHaveTextContent('统计开始日期不能晚于结束日期')
     expect(global.fetch.mock.calls.filter(([url]) => url.startsWith('/api/customer/'))).toHaveLength(1)
   })
-  it('renders segment page',()=>{render(<App/>);fireEvent.click(screen.getByRole('button',{name:'智能圈客'}));expect(screen.getByText('客群定义')).toBeInTheDocument()})
-  it('keeps drafts and in-flight results when navigating between features', async () => {
-    let completeEvaluation
-    const evaluation = new Promise(resolve => { completeEvaluation = resolve })
+  it('keeps query drafts and in-flight customer results when navigating between features', async () => {
+    let finishProfile
+    const profile = new Promise(resolve => { finishProfile = resolve })
     global.fetch = vi.fn(async url => ({
       ok: true,
       json: async () => {
         if (url === '/api/health') return {mode: 'REAL_DB'}
-        if (url === '/api/segments/evaluate') return evaluation
+        if (url === '/api/customer/C000000000000050/profile') return profile
         throw new Error(`Unexpected request ${url}`)
       },
     }))
     render(<App/>)
     await screen.findByText('REAL_DB')
-    const go = (name) => fireEvent.click(screen.getByRole('button', {name, exact: true}))
+    const go = name => fireEvent.click(screen.getByRole('button', {name, exact: true}))
+    expect(screen.queryByRole('button', {name: '智能圈客'})).not.toBeInTheDocument()
+    expect(screen.queryByText('从自然语言到可审计、安全的业务结果')).not.toBeInTheDocument()
     fireEvent.change(screen.getByRole('textbox'), {target: {value: '未发送的问数草稿'}})
-    go('智能圈客')
-    fireEvent.change(screen.getByRole('textbox'), {target: {value: '南京客群'}})
-    go('评估客群')
-    expect(screen.getByRole('button', {name: '评估中…'})).toBeDisabled()
-    expect(screen.getByRole('status')).toHaveTextContent('正在评估客群')
     go('Customer 360')
+    expect(screen.queryByText('默认脱敏，只展示可追溯的客户画像')).not.toBeInTheDocument()
     fireEvent.change(screen.getByRole('textbox', {name: '客户编号'}), {target: {value: 'C000000000000050'}})
-    completeEvaluation({status: 'success', result: [{pty_id: 'C000000000000050', average_total_asset: 600000}]})
+    go('查询')
+    expect(screen.getByRole('button', {name: '查询中'})).toBeDisabled()
     go('智能问数')
     expect(screen.getByRole('textbox')).toHaveValue('未发送的问数草稿')
-    go('智能圈客')
-    expect(screen.getByRole('textbox')).toHaveValue('南京客群')
-    const resultCard = screen.getByRole('heading', {name: '评估结果'}).closest('section')
-    expect(await within(resultCard).findByText('本次查询返回 1 行。')).toBeVisible()
+    finishProfile({status: 'success', customer_360: {basic_profile: {city: {value: '南京', kind: 'dimension'}}}})
     go('Customer 360')
     expect(screen.getByRole('textbox', {name: '客户编号'})).toHaveValue('C000000000000050')
-    expect(global.fetch.mock.calls.filter(([url]) => url === '/api/segments/evaluate')).toHaveLength(1)
-  })
-  it('reports a failed segment evaluation and lets the user retry', async () => {
-    global.fetch = vi.fn(async url => url === '/api/health'
-      ? {ok: true, json: async () => ({mode: 'REAL_DB'})}
-      : {ok: false, status: 500})
-    render(<App/>)
-    await screen.findByText('REAL_DB')
-    fireEvent.click(screen.getByRole('button', {name: '智能圈客'}))
-    fireEvent.click(screen.getByRole('button', {name: '评估客群'}))
-    expect(await screen.findByRole('alert')).toHaveTextContent('评估请求失败，请重试。')
-    expect(screen.getByRole('button', {name: '评估客群'})).toBeEnabled()
+    expect(await within(screen.getByRole('main')).findByText('南京')).toBeVisible()
+    go('营销洞察')
+    expect(screen.queryByText('事实、规则判断与建议严格分层')).not.toBeInTheDocument()
   })
   it('shows Chinese insight cards and switches between independent customer results', async () => {
     const sample = 'C000000000000397'
@@ -147,21 +133,58 @@ describe('Stage 9 acceptance surfaces',()=>{
     render(<App/>)
     fireEvent.click(screen.getByRole('button', {name: '取数评测'}))
     expect(screen.getByRole('heading', {name: '取数评测'})).toBeInTheDocument()
-    expect(screen.getByText('固定测试集原始得分')).toBeInTheDocument()
-    expect(screen.getByText('76.11%')).toBeInTheDocument()
-    expect(screen.getByText('第 8.6 阶段')).toBeInTheDocument()
+    expect(screen.queryByText('固定测试集原始得分')).not.toBeInTheDocument()
+    expect(screen.queryByText('76.11%')).not.toBeInTheDocument()
+    expect(screen.queryByText('语义理解评测演进')).not.toBeInTheDocument()
+    expect(screen.queryByText('重跑真实数据库评测，查看准确率、耗时和失败题目')).not.toBeInTheDocument()
+    expect(screen.queryByText('人工复核得分')).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', {name: '本轮专项评测'})).toBeInTheDocument()
     expect(screen.getByRole('heading', {name: '真实数据库执行准确率'})).toBeInTheDocument()
     expect(await screen.findByText('暂无真实数据库评测报告')).toBeInTheDocument()
   })
+  it('replaces the displayed live accuracy with the completed rerun', async () => {
+    const previous = {accuracy: 0.9, correct_cases: 36, total_cases: 40, duration_ms: 12000, completed_at: '2026-12-01T01:00:00Z', failures: []}
+    const latest = {
+      ...previous, accuracy: 0.875, correct_cases: 35, completed_at: '2026-12-01T02:00:00Z',
+      failures: [{case_id: 'RDB_M06', query: '南京持有股票类产品的客户有哪些？', failure_type: 'COST_BLOCK'}],
+      specialties: {semantic: {passed: 24, total: 30, rate: 0.8}},
+    }
+    let requested = false
+    global.fetch = vi.fn(async (url, options) => ({
+      ok: true,
+      json: async () => {
+        if (url === '/api/health') return {mode: 'REAL_DB'}
+        if (url === '/api/benchmark/summary') return {}
+        if (options.method === 'POST') {
+          requested = true
+          return {status: 'running', completed: 0, total: 40, latest: previous}
+        }
+        return requested ? {status: 'completed', completed: 40, total: 40, latest}
+          : {status: 'idle', completed: 0, total: 40, latest: previous}
+      },
+    }))
+    render(<App/>)
+    await screen.findByText('REAL_DB')
+    fireEvent.click(screen.getByRole('button', {name: '取数评测'}))
+    expect(await screen.findByText('90%')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', {name: '重新评测'}))
+    expect(await screen.findByRole('progressbar', {name: '评测进度'})).toBeVisible()
+    expect(screen.getByRole('button', {name: '评测中…'})).toBeDisabled()
+    await waitFor(() => expect(screen.getByText('87.5%')).toBeVisible(), {timeout: 3500})
+    expect(screen.getByText('80%')).toBeVisible()
+    expect(screen.queryByText(/24\/30 通过/)).not.toBeInTheDocument()
+    expect(screen.getByText('查询成本超限')).toBeInTheDocument()
+    expect(screen.queryByText('90%')).not.toBeInTheDocument()
+  })
   it('shows real-db dry-run badge',()=>{render(<App/>);expect(screen.getByText('DEMO / DRY RUN')).toBeInTheDocument()})
   it('has timeout-safe status presentation',()=>{render(<App/>);expect(screen.getByText('结果检查')).toBeInTheDocument()})
-  it('shows translated trace stages and only marks recorded execution as completed', async () => {
+  it('shows trace stages without status captions and keeps cost warnings and measured latency', async () => {
     global.fetch = vi.fn(async url => ({
       ok: true,
       json: async () => url === '/api/health' ? {mode: 'REAL_DB'} : {
         ...ready, mode: 'REAL_DB', status: 'blocked',
         trace: [{step: 'retrieve_semantic_context', status: 'success'}, {step: 'finish', status: 'ready'}],
-        guardrail: {allowed: true, db_explain_estimate: {estimated_rows: 2000000}, checks: [{guard: 'cost', allowed: true}]},
+        guardrail: {allowed: true, db_explain_estimate: {estimated_rows: 2000000}, checks: [{guard: 'cost', allowed: true}, {guard: 'schema', allowed: true}]},
         latency: {plan_ms: 15, end_to_end_ms: 22},
       },
     }))
@@ -171,11 +194,13 @@ describe('Stage 9 acceptance surfaces',()=>{
     await screen.findByText(/查询被安全围栏拦截/)
     fireEvent.click(screen.getByRole('button', {name: '执行追踪与安全围栏'}))
     expect(screen.getByRole('heading', {name: '执行追踪与安全围栏'})).toBeInTheDocument()
-    const flow = within(screen.getByLabelText('查询执行流程'))
-    expect(flow.getByText('结果校验').parentElement).toHaveTextContent('待执行')
-    expect(flow.getByText('数据库执行').parentElement).toHaveTextContent('待执行')
-    expect(flow.getByText('安全围栏').parentElement).toHaveTextContent('已拦截')
-    expect(within(screen.getByRole('main')).getByText('查询成本').parentElement).toHaveTextContent('已拦截')
+    const flow = screen.getByLabelText('查询执行流程')
+    expect(within(flow).getByText('数据库执行')).toBeVisible()
+    expect(flow.querySelector('small')).toBeNull()
+    const page = within(screen.getByRole('main'))
+    expect(page.queryByText('查看智能问数的执行过程、安全检查和耗时')).not.toBeInTheDocument()
+    expect(page.queryByText('通过')).not.toBeInTheDocument()
+    expect(page.getByText('查询成本').parentElement).toHaveTextContent('已拦截')
     expect(screen.getByText('22 毫秒')).toBeInTheDocument()
   })
   it('shows final result and result validation surfaces',()=>{render(<App/>);expect(screen.getByText('查询结果')).toBeInTheDocument();expect(screen.getByText('结果校验')).toBeInTheDocument()})

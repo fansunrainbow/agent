@@ -42,3 +42,13 @@
 .insight-items { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .insight-items p { margin: 6px 0 0; line-height: 1.6; }
 .insight-items small { display: block; margin-top: 5px; color: #526079; }
+.benchmark-tools { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+.benchmark-tools p, .benchmark-progress p { margin: 0; color: #526079; font-size: 13px; }
+.benchmark-tools .primary { margin: 0; }
+.benchmark-progress { margin-top: 12px; }
+.benchmark-progress progress { width: 100%; accent-color: #168466; }
+.benchmark-score { margin: 14px 0 8px; color: #42516a; }
+.benchmark-score strong { margin-right: 8px; color: #163b64; font-size: 28px; }
+.benchmark-specialty-title { margin: 22px 0 12px; font-size: 15px; }
+.benchmark-failures { display: grid; gap: 8px; padding-left: 20px; }
+.benchmark-failures small { display: block; margin-top: 3px; color: #526079; }

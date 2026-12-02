@@ -79,8 +79,8 @@ def compare_result(actual: list[Any], case: dict[str, Any], columns: list[str]) 
     absolute, relative = float(tolerance.get("absolute", .01)), float(tolerance.get("relative", 1e-9))
     detail: dict[str, Any] = {"type": kind, "correct": False}
     if kind == "scalar":
-        observed = next(iter(rows[0].values())) if rows else None
-        correct = value_equal(observed, expected, absolute, relative)
+        observed = next(iter(rows[0].values()), None) if rows else None
+        correct = len(rows) == 1 and len(rows[0]) == 1 and value_equal(observed, expected, absolute, relative)
         detail.update(expected=expected, actual=observed, absolute_tolerance=absolute, relative_tolerance=relative, correct=correct)
         if isinstance(observed, (int, float)) and isinstance(expected, (int, float)):
             error = abs(float(observed) - float(expected))
@@ -123,8 +123,11 @@ def frozen_integrity(path: Path) -> dict[str, Any]:
 
 
 class FinalRealDBBenchmarkRunner:
-    def __init__(self, connection: Any):
-        self.connection, self.agent, self.generator, self.manager = connection, AgentOrchestrator(), SQLGenerator(), ExecutionManager()
+    def __init__(self, connection: Any, *, agent: AgentOrchestrator | None = None, generator: SQLGenerator | None = None):
+        self.connection = connection
+        self.agent = agent if agent is not None else AgentOrchestrator()
+        self.generator = generator if generator is not None else SQLGenerator()
+        self.manager = ExecutionManager()
 
     @staticmethod
     def load(path: Path) -> list[dict[str, Any]]:

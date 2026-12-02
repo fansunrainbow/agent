@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .service import ROOT, service
+from .service import ROOT, live_benchmark, service
 
 
 class ChatRequest(BaseModel):
@@ -103,6 +103,16 @@ def opportunities(customer_id: str | None = None):
 @app.get("/api/benchmark/summary")
 def benchmark_summary():
     return service.benchmark_summary()
+
+
+@app.get("/api/benchmark/run")
+def benchmark_run_status():
+    return live_benchmark.snapshot()
+
+
+@app.post("/api/benchmark/run", status_code=202)
+def run_benchmark():
+    return live_benchmark.start()
 
 
 dist = ROOT / "frontend" / "dist"

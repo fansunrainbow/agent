@@ -10,7 +10,9 @@ from database.config import DatabaseConfig
 from database.mysql import MySQLReadOnlyConnection, _CursorAdapter
 from agent.services.metadata_store import MetadataStore
 from agent.services.query_text import normalize_query_text
+from benchmark.final_real_db_runner import compare_result
 from webapp.api import ChatRequest, health
+from webapp import live_benchmark as benchmark_jobs
 from webapp.service import ApplicationService
 from scripts import run_web
 
@@ -286,6 +288,57 @@ def test_benchmark_summary_does_not_invent_real_db_metrics():
     assert value["real_db_status"] in {"MEASURED", "NOT_MEASURED"}
     if value["real_db_status"] == "NOT_MEASURED":
         assert value["real_db"] is None
+
+
+def test_live_benchmark_keeps_the_last_completed_report_until_a_rerun_finishes(tmp_path, monkeypatch):
+    scheduled = []
+
+    class QueuedThread:
+        def __init__(self, *, target, args, **kwargs):
+            self.target, self.args = target, args
+
+        def start(self):
+            scheduled.append((self.target, self.args))
+
+    monkeypatch.setattr(benchmark_jobs, "Thread", QueuedThread)
+    monkeypatch.setattr(benchmark_jobs, "CASES", [{}, {}])
+    path = tmp_path / "report.json"
+    benchmark = benchmark_jobs.LiveBenchmark(path, None)
+    passed = {"case_id": "A", "query": "客户有多少？", "final_correct": True,
+              "guardrail_status": "PASS", "sql_execution_success": True}
+    failed = {"case_id": "B", "query": "南京客户有多少？", "final_correct": False,
+              "failure_type": "COST_BLOCK", "guardrail_status": "PASS", "sql_execution_success": False}
+    monkeypatch.setattr(benchmark, "_measure", lambda: ([passed, failed], {}))
+
+    first = benchmark.start()
+    assert benchmark.start()["run_id"] == first["run_id"]
+    assert len(scheduled) == 1
+    target, args = scheduled.pop()
+    target(*args)
+    assert benchmark.snapshot()["latest"]["accuracy"] == 0.5
+    specialties = benchmark.snapshot()["latest"]["specialties"]
+    assert specialties["sql_dry_run"] == {"passed": 2, "total": 2, "rate": 1.0}
+    assert specialties["end_to_end"] == {"passed": 1, "total": 2, "rate": 0.5}
+
+    second = benchmark.start()
+    assert second["run_id"] != first["run_id"]
+    assert second["latest"]["run_id"] == first["run_id"]
+    monkeypatch.setattr(benchmark, "_measure", lambda: ([passed, {**failed, "final_correct": True, "sql_execution_success": True}], {}))
+    target, args = scheduled.pop()
+    target(*args)
+    latest = benchmark.snapshot()["latest"]
+    assert latest["run_id"] == second["run_id"]
+    assert latest["accuracy"] == 1.0
+    assert latest["specialties"]["end_to_end"]["rate"] == 1.0
+    assert benchmark_jobs.LiveBenchmark(path, None).snapshot()["latest"] == latest
+
+
+def test_real_db_benchmark_checks_scalar_result_shape():
+    case = {"expected_result_type": "scalar", "gold_result": 30}
+    assert compare_result([(30,)], case, ["customer_count"])["correct"]
+    assert not compare_result([(30,), (20,)], case, ["customer_count"])["correct"]
+    assert not compare_result([(30, 20)], case, ["customer_count", "other"])["correct"]
+    assert not compare_result([], {**case, "gold_result": None}, ["customer_count"])["correct"]
 
 
 def test_web_runner_rejects_remote_bind_without_explicit_acknowledgement(monkeypatch):

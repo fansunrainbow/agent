@@ -1,10 +1,10 @@
 import React, {useEffect, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {Activity, BarChart3, Bot, ChevronDown, CircleUserRound, Database, GitBranch, LayoutDashboard, Search, Send, ShieldCheck, Target, UsersRound} from 'lucide-react'
+import {Activity, BarChart3, Bot, ChevronDown, CircleUserRound, Database, GitBranch, LayoutDashboard, Search, Send, ShieldCheck, Target} from 'lucide-react'
 import './styles.css'
 
 const nav = [
-  ['智能问数', Bot], ['智能圈客', UsersRound], ['Customer 360', CircleUserRound],
+  ['智能问数', Bot], ['Customer 360', CircleUserRound],
   ['营销洞察', Target], ['取数评测', BarChart3], ['执行追踪与安全围栏', GitBranch],
 ]
 const samples = ['南京客户有多少？', '2026年Q1南京客户日均资产是多少？', '筛选日均资产超过50万的客户。']
@@ -36,7 +36,7 @@ function PlanCard({plan}) {
 const guardLabels = {Schema:'表和字段', Security:'SQL 安全', Join:'表关联', Cost:'查询成本', Parameters:'参数校验', Result:'结果检查'}
 const guardStatuses = {PASS:'通过', WARN:'有提示', BLOCK:'已拦截', WAIT:'待检查'}
 
-function Guardrail({data, result, localized=false}) {
+function Guardrail({data, result, localized=false, hidePass=false}) {
   const checks = ['Schema', 'Security', 'Join', 'Cost', 'Parameters', 'Result']
   const byName = Object.fromEntries((data?.checks || []).map(x=>[x.guard, x]))
   return <div className="guard-list">{checks.map(name=>{
@@ -47,7 +47,7 @@ function Guardrail({data, result, localized=false}) {
     const check = byName[key] || (name === 'Result' ? result : joinCheck)
     const state = name === 'Cost' && data?.db_explain_estimate ? 'BLOCK'
       : check ? (check.allowed ? (check.issues?.length ? 'WARN' : 'PASS') : 'BLOCK') : 'WAIT'
-    return <div key={name}><span>{localized ? guardLabels[name] : name}</span><State value={state} label={localized ? guardStatuses[state] : state}/></div>
+    return <div key={name}><span>{localized ? guardLabels[name] : name}</span>{(!hidePass || state !== 'PASS') && <State value={state} label={localized ? guardStatuses[state] : state}/>}</div>
   })}</div>
 }
 
@@ -213,7 +213,7 @@ function ChatPage({mode, setLast}) {
       <div className="eyebrow chat-samples">示例问题</div>
       {samples.map(x => <button key={x} onClick={() => setQuery(x)} disabled={loading}>{x}</button>)}
     </aside>
-    <section className="chat"><div className="page-title"><div><h1>智能问数</h1><p>从自然语言到可审计、安全的业务结果</p></div><Badge mode={current?.mode || mode}/></div>
+    <section className="chat"><div className="page-title"><div><h1>智能问数</h1></div><Badge mode={current?.mode || mode}/></div>
       <div className="messages" ref={messageList} role="log" aria-label="问数对话">{messages.length===0?<div className="welcome"><div className="botmark"><Bot/></div><h2>今天想了解什么业务问题？</h2><p>输入问题后，查询结果会显示在这里。</p></div>:messages.map((m,i)=><div key={i} className={`bubble ${m.role}${m.response?.status==='success'?' with-answer':''}`}>{m.response?<QueryAnswer response={m.response}/>:<span>{m.text}</span>}</div>)}</div>
       <div className="composer"><textarea aria-label="输入问题" value={query} onChange={e=>setQuery(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();submit()}}}/><button onClick={submit} disabled={loading || !query.trim()}><Send size={18}/>{loading?'处理中':'发送'}</button></div>
     </section>
@@ -230,51 +230,6 @@ function ChatPage({mode, setLast}) {
   </div>
 }
 
-function SegmentPage({mode}) {
-  const [query, setQuery] = useState('筛选2026年Q1南京日均资产超过50万的客户')
-  const [data, setData] = useState(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-
-  async function evaluate(event) {
-    event.preventDefault()
-    const definition = query.trim()
-    if (loading || !definition) return
-    setLoading(true)
-    setData(null)
-    setError('')
-    try {
-      setData(await api('/api/segments/evaluate', {
-        method: 'POST',
-        body: JSON.stringify({query: definition, execute: mode === 'REAL_DB'}),
-      }))
-    } catch {
-      setError('评估请求失败，请重试。')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  return <Page title="智能圈客" desc="自然语言定义客群，规则、条件与证据完整可见" mode={mode}>
-    <div className="two-col">
-      <Card title="客群定义">
-        <form onSubmit={evaluate}>
-          <textarea className="big-input" aria-label="客群定义" value={query} onChange={event => setQuery(event.target.value)}/>
-          <button type="submit" className="primary" disabled={loading || !query.trim()}>{loading ? '评估中…' : '评估客群'}</button>
-        </form>
-      </Card>
-      <Card title="评估结果">
-        {loading && <div role="status"><Empty text="正在评估客群，请稍候。"/></div>}
-        {error && <p role="alert">{error}</p>}
-        {data && <>
-          <QueryAnswer response={data}/>
-          <details><summary>查看查询计划与评估证据 <ChevronDown size={14}/></summary><pre>{JSON.stringify(data, null, 2)}</pre></details>
-        </>}
-        {!loading && !error && !data && <Empty text="运行后展示真实安全结果与证据。"/>}
-      </Card>
-    </div>
-  </Page>
-}
 const profileSections = {
   basic_profile: '基础画像', asset_profile: '资产画像', holding_profile: '持仓画像',
   trading_profile: '交易画像', fund_flow_profile: '资金流向', allocation_profile: '资产配置', tags: '客户标签',
@@ -344,7 +299,7 @@ function CustomerPage({mode, availablePeriod}) {
   const profile = data?.customer_360
   const period = profile?.metric_time_range
   const message = error || data?.message || (data?.profile_warnings?.length ? '部分指标查询未完成，可重新查询。' : '')
-  return <Page title="Customer 360" desc="默认脱敏，只展示可追溯的客户画像" mode={mode}>
+  return <Page title="Customer 360" mode={mode}>
     <form onSubmit={load}>
       <div className="search">
         <Search size={18}/>
@@ -422,7 +377,7 @@ function OpportunityPage({mode}) {
   const facts = Object.fromEntries(Object.entries(data?.trace?.features ?? {}).filter(([, item]) => item.value != null))
   const empty = pending ? '正在等待分析结果…' : result ? '暂无分析结果。' : '输入客户编号后点击分析。'
 
-  return <Page title="营销洞察" desc="事实、规则判断与建议严格分层" mode={mode}>
+  return <Page title="营销洞察" mode={mode}>
     <form className="search" onSubmit={load}>
       <Search size={18}/>
       <input aria-label="客户编号" aria-describedby="insight-id-help" value={input} onChange={event => setInput(event.target.value)} placeholder="输入一个或多个客户编号"/>
@@ -457,30 +412,104 @@ function OpportunityPage({mode}) {
   </Page>
 }
 
-function BenchmarkPage({mode}) {
-  const [data,setData]=useState(null); useEffect(()=>{api('/api/benchmark/summary').then(setData).catch(()=>{})},[])
-  const h=data?.headline||{raw_frozen:76.11,adjudicated:91.15,semantic_raw:83.33,generalization_f1:87.27,sql_dry_run:93.33,multi_turn:80,end_to_end_dry_run:85,hallucination_handling:100,guardrail:100,stability:100}
-  const labels = {
-    raw_frozen: '固定测试集原始得分', adjudicated: '人工复核得分', semantic_raw: '语义理解正确率',
-    generalization_f1: '泛化识别 F1 分数', sql_dry_run: 'SQL 试运行通过率', multi_turn: '多轮对话通过率',
-    end_to_end_dry_run: '端到端试运行通过率', hallucination_handling: '幻觉处理通过率',
-    guardrail: '安全围栏测试通过率', stability: '输出稳定率',
+const benchmarkFailureLabels = {
+  SEMANTIC_ERROR: '未生成可执行计划', ENTITY_RESOLUTION_ERROR: '实体识别失败', TIME_PARSE_ERROR: '时间识别失败',
+  PLAN_ERROR: '查询计划未通过校验', SQL_COMPILE_ERROR: 'SQL 生成失败', COST_BLOCK: '查询成本超限',
+  GUARDRAIL_BLOCK: '查询被安全围栏拦截', TIMEOUT: '查询超时', RESULT_VALIDATION_ERROR: '结果未通过校验',
+  DB_EXECUTION_ERROR: '数据库执行失败', RESULT_MISMATCH: '返回结果与参考答案不一致', RANKING_MISMATCH: '排名与参考答案不一致',
+  GOLD_ERROR: '评测比较失败',
+}
+const benchmarkPercent = new Intl.NumberFormat('zh-CN', {style: 'percent', maximumFractionDigits: 2})
+const benchmarkSpecialties = {
+  semantic: '语义理解正确率',
+  sql_dry_run: 'SQL 试运行通过率',
+  end_to_end: '端到端运行通过率',
+  guardrail: '安全围栏测试通过率',
+  stability: '输出稳定率',
+}
+
+function LiveBenchmarkCard({mode}) {
+  const [run, setRun] = useState(null)
+  const [starting, setStarting] = useState(false)
+  const [error, setError] = useState('')
+  const running = run?.status === 'running'
+  const latest = run?.latest
+
+  useEffect(() => {
+    let cancelled = false
+    let timer
+    async function refresh() {
+      try {
+        const status = await api('/api/benchmark/run')
+        if (cancelled) return
+        setRun(status)
+        setError('')
+        if (status.status === 'running') timer = setTimeout(refresh, 1500)
+      } catch {
+        if (cancelled) return
+        setError('暂时无法获取评测进度，正在重试。')
+        timer = setTimeout(refresh, 3000)
+      }
+    }
+    timer = setTimeout(refresh, running ? 1500 : 0)
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [running])
+
+  async function start() {
+    if (starting || running || mode !== 'REAL_DB') return
+    setStarting(true)
+    setError('')
+    try {
+      setRun(await api('/api/benchmark/run', {method: 'POST'}))
+    } catch {
+      setError('未能启动评测，请重试。')
+    } finally {
+      setStarting(false)
+    }
   }
-  const stages = data?.evolution?.labels ?? ['Initial', 'Stage 8.2', 'Stage 8.3', 'Stage 8.4', 'Stage 8.5', 'Stage 8.6']
-  const semanticScores = [26.67, 83.33, 83.33, 83.33, 83.33, 83.33]
-  return <Page title="取数评测" desc="查看固定测试集成绩、各阶段语义理解得分及真实数据库评测状态" mode={mode}>
-    <div className="metric-grid">{Object.entries(h).map(([key, value]) => <div className="metric" key={key}>
-      <span>{labels[key]}</span><strong>{value}%</strong><i style={{width: `${value}%`}}/>
-    </div>)}</div>
-    <Card title="语义理解评测演进">
-      <div className="trend">{stages.map((stage, index) => <div key={stage}>
-        <span>{stage === 'Initial' ? '初始版本' : stage.replace(/^Stage (.+)$/, '第 $1 阶段')}</span>
-        <b>{semanticScores[index]}%</b>
-      </div>)}</div>
-    </Card>
-    <Card title="真实数据库执行准确率">
-      <Empty text={data?.real_db_status === 'MEASURED' ? '真实数据库评测已完成' : '暂无真实数据库评测报告'}/>
-    </Card>
+
+  return <>
+  <Card title="真实数据库执行准确率">
+    <div className="benchmark-tools">
+      <p>根据当前评测题库中的题目，在 MySQL 和 Agent 上进行验证计算。</p>
+      <button className="primary" type="button" onClick={start} disabled={mode !== 'REAL_DB' || starting || running || !run}>
+        {running || starting ? '评测中…' : latest ? '重新评测' : '开始评测'}
+      </button>
+    </div>
+    {running && <div className="benchmark-progress">
+      <p role="status">{run.phase === 'specialties' ? '取数题已完成，正在运行专项评测…' : `已完成 ${run.completed} / ${run.total} 题`}</p>
+      <progress aria-label="评测进度" value={run.completed} max={run.total}/>
+    </div>}
+    {(error || run?.status === 'failed') && <p role="alert">{error || run.message}</p>}
+    {mode !== 'REAL_DB' && <p>连接只读 MySQL 后即可开始评测。</p>}
+    {latest ? <>
+      <p className="benchmark-score"><strong>{benchmarkPercent.format(latest.accuracy)}</strong> {latest.correct_cases} / {latest.total_cases} 题通过</p>
+      <p className="profile-period">最近完成 {new Date(latest.completed_at).toLocaleString('zh-CN')} · 用时 {profileAmount.format(latest.duration_ms / 1000)} 秒</p>
+      {latest.failures.length > 0 && <details>
+        <summary>查看 {latest.failures.length} 道失败题目 <ChevronDown size={14}/></summary>
+        <ul className="benchmark-failures">{latest.failures.map(item => <li key={item.case_id}>
+          <span>{item.query}</span><small>{benchmarkFailureLabels[item.failure_type] ?? '评测失败'}</small>
+        </li>)}</ul>
+      </details>}
+    </> : !running && <Empty text="暂无真实数据库评测报告"/>}
+  </Card>
+    <h2 className="benchmark-specialty-title">本轮专项评测</h2>
+    {running && latest?.specialties && <p className="profile-period">评测进行中，下方显示上一轮专项结果。</p>}
+    <div className="metric-grid">{Object.entries(benchmarkSpecialties).map(([key, label]) => {
+      const score = latest?.specialties?.[key]
+      return <div className="metric" key={key}>
+        <span>{label}</span>
+        <strong>{score?.rate == null ? '—' : benchmarkPercent.format(score.rate)}</strong>
+        {score?.rate != null && <i style={{width: `${score.rate * 100}%`}}/>}
+      </div>
+    })}</div>
+    {!latest?.specialties && !running && <p className="profile-period">完成一轮评测后显示专项结果。</p>}
+  </>
+}
+
+function BenchmarkPage({mode}) {
+  return <Page title="取数评测" mode={mode}>
+    <LiveBenchmarkCard mode={mode}/>
   </Page>
 }
 
@@ -496,32 +525,18 @@ const traceLatencyLabels = {
 
 function TracePage({mode, last}) {
   const latency = last?.latency ?? {}
-  const planCheck = last?.trace?.findLast(entry => ['validate_query_plan', 'validate_repaired_plan', 'build_query_plan'].includes(entry.step))
-  const planStatus = last?.status === 'needs_clarification' ? '待澄清'
-    : last?.status === 'unsupported' ? '超出支持范围'
-    : planCheck?.status === 'failed' ? '未通过'
-    : last?.query_plan ? '已生成' : null
   const costBlocked = last?.guardrail?.db_explain_estimate != null
-  const guardStatus = costBlocked || last?.guardrail?.allowed === false ? '已拦截'
-    : last?.guardrail?.allowed === true ? '通过' : null
   const steps = [
-    ['用户提问', last && '已接收'],
-    ['语义匹配', last?.trace?.some(entry => entry.step === 'retrieve_semantic_context' && entry.status === 'success') && '已完成'],
-    ['查询计划', planStatus],
-    ['SQL 生成', last?.sql ? '已生成' : last?.guardrail && '生成失败'],
-    ['安全围栏', guardStatus],
-    ['数据库执行', latency.db_execution != null ? '已完成' : last?.status === 'execution_error' && '执行失败'],
-    ['结果校验', last?.result_validation && (last.result_validation.allowed ? '通过' : '已拦截')],
-    ['营销分析', '独立运行'],
+    '用户提问', '语义匹配', '查询计划', 'SQL 生成', '安全围栏', '数据库执行', '结果校验', '营销分析',
   ]
-  return <Page title="执行追踪与安全围栏" desc="查看智能问数的执行过程、安全检查和耗时" mode={mode}>
-    <div className="trace-flow" aria-label="查询执行流程">{steps.map(([label, status], index) => <React.Fragment key={label}>
-      <div><span>{index + 1}</span><strong>{label}</strong><small>{status || '待执行'}</small></div>
+  return <Page title="执行追踪与安全围栏" mode={mode}>
+    <div className="trace-flow" aria-label="查询执行流程">{steps.map((label, index) => <React.Fragment key={label}>
+      <div><span>{index + 1}</span><strong>{label}</strong></div>
       {index < steps.length - 1 && <b aria-hidden="true">→</b>}
     </React.Fragment>)}</div>
     <div className="two-col">
       <Card title="安全围栏检查">
-        <Guardrail data={last?.guardrail} result={last?.result_validation} localized/>
+        <Guardrail data={last?.guardrail} result={last?.result_validation} localized hidePass/>
         {costBlocked && <p role="status">预计扫描行数超过安全上限，查询已拦截。</p>}
       </Card>
       <Card title="各阶段耗时">
@@ -536,7 +551,7 @@ function TracePage({mode, last}) {
   </Page>
 }
 function Card({title,children}) {return <section className="card"><h3>{title}</h3>{children}</section>}
-function Page({title,desc,mode,children}) {return <main className="page"><div className="page-title"><div><h1>{title}</h1><p>{desc}</p></div><Badge mode={mode}/></div>{children}</main>}
+function Page({title,mode,children}) {return <main className="page"><div className="page-title"><h1>{title}</h1><Badge mode={mode}/></div>{children}</main>}
 
 export function App() {
   const [active, setActive] = useState('智能问数')
@@ -558,7 +573,6 @@ export function App() {
 
   const pages = {
     '智能问数': <ChatPage mode={mode} setLast={setLast}/>,
-    '智能圈客': <SegmentPage mode={mode}/>,
     'Customer 360': <CustomerPage mode={mode} availablePeriod={profilePeriod}/>,
     '营销洞察': <OpportunityPage mode={mode}/>,
     '取数评测': <BenchmarkPage mode={mode}/>,

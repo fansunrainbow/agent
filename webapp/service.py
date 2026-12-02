@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from agent.orchestrator import AgentOrchestrator
 from agent.services.metadata_store import MetadataStore
+from benchmark.final_real_db_runner import FinalRealDBBenchmarkRunner
 from database import DatabaseConfig, create_readonly_connection
 from database.privacy import safe_records
 from guardrail.catalog import MetadataCatalog
@@ -21,6 +22,7 @@ from guardrail.execution_manager import ExecutionManager
 from guardrail.sql_generator import SQLGenerationError, SQLGenerator
 from marketing.tools import MarketingTools
 from .chat_history import ChatHistory
+from .live_benchmark import LiveBenchmark
 from .profile_metrics import ProfileMetrics
 
 
@@ -238,4 +240,12 @@ class ApplicationService:
         }
 
 
+def create_live_benchmark_runner(connection):
+    store = MetadataStore(dimension_loader=_load_geographic_values)
+    return FinalRealDBBenchmarkRunner(
+        connection, agent=AgentOrchestrator(store=store), generator=SQLGenerator(MetadataCatalog(store=store)),
+    )
+
+
 service = ApplicationService(history_path=ROOT / "chat_history.sqlite")
+live_benchmark = LiveBenchmark(ROOT / "benchmark" / "reports" / "live" / "summary.json", create_live_benchmark_runner)

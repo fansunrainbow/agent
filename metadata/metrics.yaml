@@ -225,7 +225,7 @@ metrics:
     domain: holding
 
     description: >
-      客户持有产品的市场价值。
+      客户持有产品的市场价值。多日统计期间采用该期间最后一个可用持仓快照。
 
     source_tables:
       - dwd_cust_hold_d
@@ -1350,10 +1350,10 @@ metrics:
       - 基金占比
       - 基金配置比例
 
-    null_policy: denominator_zero_returns_null
+    null_policy: absent_category_is_zero_when_total_exists
 
     explain:
-      formula_text: 基金持仓占比 = 基金持仓市值 / 总持仓市值
+      formula_text: 基金持仓占比 = 基金持仓市值 / 总持仓市值。有总持仓但无基金持仓时为 0，总持仓缺失或为 0 时为空。
       unit: 比例
       decimal_places: 4
 
