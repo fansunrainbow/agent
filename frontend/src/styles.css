@@ -52,3 +52,21 @@
 .benchmark-specialty-title { margin: 22px 0 12px; font-size: 15px; }
 .benchmark-failures { display: grid; gap: 8px; padding-left: 20px; }
 .benchmark-failures small { display: block; margin-top: 3px; color: #526079; }
+
+.plan-filter-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.plan-filter-toggle:hover, .plan-filter-toggle[aria-expanded="true"] { background: #eaf2fc; }
+.plan-filter-toggle:focus-visible { outline: 2px solid #1c62aa; outline-offset: 2px; }
+.plan-filter-toggle svg { flex: none; color: #55708e; }
+.plan-filter-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.plan-filter-panel { margin-top: 7px; padding: 8px 10px; border-radius: 6px; background: #f6f8fb; }
+.plan-filter-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.plan-filter-list li + li { margin-top: 3px; }

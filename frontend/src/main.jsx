@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState} from 'react'
+import React, {useEffect, useId, useRef, useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Activity, BarChart3, Bot, ChevronDown, CircleUserRound, Database, GitBranch, LayoutDashboard, Search, Send, ShieldCheck, Target} from 'lucide-react'
 import './styles.css'
@@ -18,19 +18,65 @@ async function api(path, options) {
 function Badge({mode}) { return <span className={`mode ${mode?.startsWith('REAL') ? 'real' : 'demo'}`}><Database size={14}/>{mode || 'DEMO / DRY RUN'}</span> }
 function State({value='PASS', label=value}) { return <span className={`state ${value.toLowerCase()}`}>{label}</span> }
 
+const filterOperators = {
+  eq: '等于', neq: '不等于', gt: '大于', gte: '大于或等于', lt: '小于', lte: '小于或等于',
+  in: '属于', not_in: '不属于', between: '介于', contains: '包含', starts_with: '开头是',
+  ends_with: '结尾是', exists: '存在', not_exists: '不存在', is_null: '为空', is_not_null: '不为空',
+}
+const filterGroups = {and: '同时满足', or: '满足任一条件', not: '排除以下条件'}
+const filterValues = {
+  gender: {female: '女', male: '男', unknown: '未知', other: '其他', 5000001: '未知', 5000002: '男', 5000003: '女', 5000005: '其他'},
+  customer_level: {diamond: '钻石', platinum: '白金', gold: '金卡', silver: '银卡', standard: '普通', 1000001: '钻石', 1000002: '白金', 1000003: '金卡', 1000004: '银卡'},
+  customer_status: {normal: '正常', closed: '销户', dormant_confirmed: '休眠已确认', 2000001: '正常', 2000004: '销户', 2000005: '休眠已确认'},
+}
+
+function FilterList({filters}) {
+  return <ul className="plan-filter-list">
+    {filters.map((filter, index) => <li key={filter.id ?? index}>
+      {filter.conditions ? <>
+        <strong>{filterGroups[filter.logic] ?? filter.logic}</strong>
+        <FilterList filters={filter.conditions}/>
+      </> : <>
+        <strong>{resultLabels[filter.target] ?? filter.target}</strong>{' '}
+        {filterOperators[filter.operator] ?? filter.operator}
+        {filter.value != null && <> {(Array.isArray(filter.value) ? filter.value : [filter.value])
+          .map(value => filterValues[filter.target]?.[value] ?? formatResultValue(value)).join('、')}</>}
+      </>}
+    </li>)}
+  </ul>
+}
+
 function PlanCard({plan}) {
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const filtersId = useId()
   if (!plan) return <Empty text="提交问题后，这里会显示理解结果和查询计划。"/>
+  const filters = plan.filters ?? []
   const items = [
     ['查询意图', plan.intent],
     ['分析对象', plan.subject],
     ['业务指标', plan.metrics?.join(', ') || '—'],
     ['分析维度', plan.dimensions?.join(', ') || '—'],
-    ['筛选条件', `${plan.filters?.length || 0} 条`],
+    ['筛选条件', `${filters.length} 条`],
     ['统计期间', plan.time_range ? JSON.stringify(plan.time_range) : '—'],
     ['排序方式', plan.order_by?.length ? JSON.stringify(plan.order_by) : '—'],
     ['返回上限', plan.limit ?? '—'],
   ]
-  return <div><div className="plan-grid">{items.map(([k,v])=><div className="plan-item" key={k}><span>{k}</span><strong>{v}</strong></div>)}</div><details><summary>查看原始 JSON <ChevronDown size={14}/></summary><pre>{JSON.stringify(plan,null,2)}</pre></details></div>
+  return <div>
+    <div className="plan-grid">
+      {items.map(([label, value]) => label === '筛选条件' && filters.length > 0
+        ? <button key={label} type="button" className="plan-item plan-filter-toggle"
+            aria-label={`${label} ${value}`} aria-expanded={filtersOpen} aria-controls={filtersId}
+            onClick={() => setFiltersOpen(open => !open)}>
+            <div><span>{label}</span><strong>{value}</strong></div>
+            <ChevronDown size={16} aria-hidden="true"/>
+          </button>
+        : <div className="plan-item" key={label}><span>{label}</span><strong>{value}</strong></div>)}
+    </div>
+    {filters.length > 0 && <div id={filtersId} className="plan-filter-panel" hidden={!filtersOpen}>
+      <FilterList filters={filters}/>
+    </div>}
+    <details><summary>查看原始 JSON <ChevronDown size={14}/></summary><pre>{JSON.stringify(plan,null,2)}</pre></details>
+  </div>
 }
 
 const guardLabels = {Schema:'表和字段', Security:'SQL 安全', Join:'表关联', Cost:'查询成本', Parameters:'参数校验', Result:'结果检查'}
@@ -219,7 +265,7 @@ function ChatPage({mode, setLast}) {
     </section>
     <aside className="inspector" aria-label="查询执行详情">
       <div className="eyebrow">查询执行详情</div>
-      <h3>问题理解与查询计划</h3><PlanCard plan={current?.query_plan}/>
+      <h3>问题理解与查询计划</h3><PlanCard key={current?.query_id} plan={current?.query_plan}/>
       <h3>生成的 SQL</h3><pre className="sql">{current?.sql || '等待生成'}</pre>
       <h3>绑定参数</h3><pre>{JSON.stringify(current?.params || {},null,2)}</pre>
       <h3>安全检查</h3><Guardrail data={current?.guardrail} result={current?.result_validation} localized/>

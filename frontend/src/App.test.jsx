@@ -16,6 +16,35 @@ describe('Stage 9 acceptance surfaces',()=>{
   it('renders the execution inspector',()=>{render(<App/>);expect(screen.getByRole('complementary',{name:'查询执行详情'})).toBeInTheDocument()})
   it('renders guardrail checks',()=>{render(<App/>);expect(screen.getByText('SQL 安全')).toBeInTheDocument();expect(screen.getAllByText('待检查')).toHaveLength(6)})
   it('separates SQL and parameters',()=>{render(<App/>);expect(screen.getByText('生成的 SQL')).toBeInTheDocument();expect(screen.getByText('绑定参数')).toBeInTheDocument()})
+  it('expands query plan filters with readable values and preserves logical groups', async () => {
+    const filters = [
+      {id: 'f1', target: 'customer_status', operator: 'not_in', value: ['2000005', '2000004']},
+      {id: 'f2', target: 'net_inflow', operator: 'gt', value: 0},
+      {logic: 'or', conditions: [
+        {id: 'f3', target: 'city', operator: 'eq', value: '南京'},
+        {id: 'f4', target: 'gender', operator: 'eq', value: 'female'},
+      ]},
+    ]
+    global.fetch = vi.fn(async url => ({ok: true, json: async () => url === '/api/health'
+      ? {mode: 'REAL_DB'} : {...ready, mode: 'REAL_DB', query_plan: {...ready.query_plan, filters}}}))
+    render(<App/>)
+    await screen.findByText('REAL_DB')
+    fireEvent.click(screen.getByRole('button', {name: '发送'}))
+    const toggle = await screen.findByRole('button', {name: '筛选条件 3 条'})
+    const panel = document.getElementById(toggle.getAttribute('aria-controls'))
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(panel).not.toBeVisible()
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(panel).toBeVisible()
+    expect(panel).toHaveTextContent('客户状态 不属于 休眠已确认、销户')
+    expect(panel).toHaveTextContent('净流入 大于 0')
+    expect(panel).toHaveTextContent('满足任一条件')
+    expect(panel).toHaveTextContent('城市 等于 南京')
+    expect(panel).toHaveTextContent('性别 等于 女')
+    fireEvent.click(toggle)
+    expect(panel).not.toBeVisible()
+  })
   it('renders the Chinese customer 360 cards and their available metrics', async () => {
     const available = {start: '2026-01-01', end: '2026-03-31'}
     global.fetch = vi.fn(async url => ({
