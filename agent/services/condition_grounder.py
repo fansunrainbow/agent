@@ -13,6 +13,8 @@ class ConditionGrounder:
     """Split a request and ground each condition against one typed registry."""
 
     SPLIT_PATTERN = re.compile(r"[，,。；;、]|同时|并且|以及|且")
+    DIMENSION_EXCLUSION = re.compile(r"(?:排除|不包括|不含|剔除|不是|非)\s*$")
+    EXCLUSION_LIST_SEPARATOR = re.compile(r"(?:的?客户)?\s*(?:和|与|以及|及|、|或者?)\s*")
     CONTROL_WORDS = (
         "查询", "筛选", "帮我找", "找出", "找", "只看", "客户中", "客户里",
         "客户的", "客户", "个人", "名", "地区", "请", "一下", "分析", "查看", "统计",
@@ -85,6 +87,29 @@ class ConditionGrounder:
             dimension_id: [definition.get("name", ""), *(definition.get("aliases", []) or [])]
             for dimension_id, definition in self.dimensions.items()
         }
+
+    @classmethod
+    def _excluded_dimension_values(cls, clause: str, values: list[dict[str, Any]]) -> set[tuple[str, str, int]]:
+        matches = []
+        for value in values:
+            surface = value.get("matched_surface")
+            start = clause.find(surface) if surface else -1
+            if start >= 0:
+                matches.append((start, start + len(surface), value["dimension_id"], value["value"]))
+
+        excluded = set()
+        previous_end = -1
+        previous_dimension = None
+        for start, end, dimension, value in sorted(matches, key=lambda match: match[0]):
+            starts_exclusion = cls.DIMENSION_EXCLUSION.search(clause[:start])
+            continues_exclusion = (
+                dimension == previous_dimension and previous_end <= start
+                and cls.EXCLUSION_LIST_SEPARATOR.fullmatch(clause[previous_end:start])
+            )
+            if starts_exclusion or continues_exclusion:
+                excluded.add((dimension, value, start))
+                previous_end, previous_dimension = end, dimension
+        return excluded
 
     def _concept_catalog(self) -> dict[str, list[str]]:
         return {
@@ -286,8 +311,14 @@ class ConditionGrounder:
         dimension_catalog = self._dimension_catalog()
         concept_catalog = self._concept_catalog()
         clauses = [item.strip() for item in self.SPLIT_PATTERN.split(clause_text) if item.strip()]
+        continued_exclusions = self._excluded_dimension_values(
+            clause_text, self.dimension_tool.find_values(clause_text).data or [],
+        ) if any(separator in clause_text for separator in ("、", "以及")) else set()
+        clause_end = 0
 
         for clause in clauses:
+            clause_start = clause_text.index(clause, clause_end)
+            clause_end = clause_start + len(clause)
             segment_items = self._segment_conditions(clause, query)
             if not any(marker in query for marker in ("筛选", "找出", "选出", "哪些", "客户中", "客户里")) and not any(
                 "客户" in str(item.get("original_surface", "")) for item in segment_items
@@ -376,9 +407,10 @@ class ConditionGrounder:
                     )
 
             concept_matches = self._catalog_matches(clause, concept_catalog)
-            value_result = self.dimension_tool.find_values(clause)
+            dimension_values = self.dimension_tool.find_values(clause).data or []
+            excluded_values = self._excluded_dimension_values(clause, dimension_values)
             value_surfaces: list[str] = []
-            for value in value_result.data or []:
+            for value in dimension_values:
                 surface = str(value.get("matched_surface") or value.get("value") or "")
                 if value.get("dimension_id") in {"product_primary_category", "product_secondary_category"} and "客户" not in query:
                     continue
@@ -394,9 +426,11 @@ class ConditionGrounder:
                     continue
                 value_surfaces.append(surface)
                 action = self._patch_action(query, "dimension")
+                key = (value["dimension_id"], value["value"], start)
+                excluded = key in excluded_values or (*key[:2], clause_start + start) in continued_exclusions
                 add(
                     original_surface=surface or clause, semantic_type="dimension",
-                    target=value["dimension_id"], operator="eq", value=value["value"],
+                    target=value["dimension_id"], operator="neq" if excluded else "eq", value=value["value"],
                     source=value["source"], confidence=1.0, patch_action=action,
                 )
 

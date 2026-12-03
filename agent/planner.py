@@ -165,6 +165,7 @@ class Planner:
         time_range = time_condition.value if time_condition else None
 
         filters: list[dict[str, Any]] = []
+        dimension_filters: dict[tuple[str, str], dict[str, Any]] = {}
         metric_filters: list[dict[str, Any]] = []
         patch_operations: list[dict[str, Any]] = []
         for item in resolved:
@@ -184,6 +185,7 @@ class Planner:
                     "source": "explicit", "confidence": item.confidence,
                 }
                 filters.append(dimension_filter)
+                dimension_filters[item.target, item.original_surface] = dimension_filter
             elif (
                 item.semantic_type == "entity" and item.target
                 and item.operator in {"exists", "not_exists"} and item.value is None
@@ -322,6 +324,19 @@ class Planner:
                 item["target"] for item in filters if "logic" not in item and item.get("type") == "dimension"
             }
             group_by = [item for item in dimensions if item not in filtered_dimensions]
+        dimension = state.grouped_dimension or state.combined_dimension
+        if dimension:
+            matching_filters = [
+                item for item in filters
+                if item["type"] == "dimension" and item["target"] == dimension and item["operator"] == "eq"
+            ]
+            if len(matching_filters) >= 2:
+                if state.grouped_dimension:
+                    group_by = self._unique([*group_by, dimension])
+                filters = [item for item in filters if item not in matching_filters]
+                filters.append({
+                    **matching_filters[0], "operator": "in", "value": [item["value"] for item in matching_filters],
+                })
 
         holding_breakdown = next((item for item in resolved if item.scope == "holding_product_breakdown"), None)
         if holding_breakdown:
@@ -365,7 +380,7 @@ class Planner:
             marker in state.user_query for marker in ("趋势", "走势", "变化趋势")
         ):
             order_by = [{"field": group_by[0], "direction": "asc"}]
-        if group_by and any(
+        if group_by and not state.grouped_dimension and any(
             item.semantic_type == "concept"
             and self.dictionary.get(item.target or "", {}).get("dimension") in {
                 "customer_level", "customer_status", "customer_type", "gender", "age_group", "education", "profession",
@@ -382,7 +397,18 @@ class Planner:
                 "candidates": [],
             })
 
-        if any(marker in state.user_query for marker in self.language.get("logic_markers", {}).get("or", [])) and len(filters) > 1:
+        if state.dimension_alternatives:
+            if all(key in dimension_filters for branch in state.dimension_alternatives for key in branch):
+                branches = [[dimension_filters[key].copy() for key in branch] for branch in state.dimension_alternatives]
+                filters = [item for item in filters if not any(item in branch for branch in branches)]
+                filters.append({"logic": "or", "conditions": [
+                    {"logic": "and", "conditions": branch} for branch in branches
+                ]})
+            else:
+                ambiguities.append({"term": "或条件的范围", "type": "dimension", "question": "请明确两组各自的筛选条件。"})
+        elif not (state.grouped_dimension or state.combined_dimension or state.exclusion_or_scoped) and any(
+            marker in state.user_query for marker in self.language.get("logic_markers", {}).get("or", [])
+        ) and len(filters) > 1:
             filters = [{"logic": "or", "conditions": filters}]
 
         subject_mapping = self.language.get("subject_by_dimension", {})
@@ -429,7 +455,14 @@ class Planner:
         }
 
         previous = state.conversation_context.get("previous_plan")
-        if isinstance(previous, dict):
+        if isinstance(previous, dict) and state.replacement_conflict:
+            plan_data = deepcopy(previous)
+            plan_data.update(status="needs_clarification", ambiguities=ambiguities, context={
+                "parent_plan_id": state.conversation_context.get("parent_plan_id") or "previous_plan",
+                "operation": "refine",
+            })
+            plan_data["confidence"]["overall"] = 0.5
+        elif isinstance(previous, dict):
             plan_data, changes = self.context_manager.apply(
                 previous, plan_data, state.conversation_context.get("parent_plan_id"), patch_operations,
                 query=state.user_query, metrics=self.metrics,

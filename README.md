@@ -102,6 +102,22 @@ python scripts/run_web.py --host 127.0.0.1 --port 8000
 
 当前 Web API 是本机比赛演示入口，不包含用户认证。启动脚本默认只绑定回环地址；绑定非回环地址必须显式增加 `--allow-remote`，且在接入认证、授权与 TLS 前不得部署到内网或公网。
 
+### 可选的大模型查询规划
+
+默认使用规则规划。要接入支持 Chat Completions JSON 模式的服务识别业务术语，在项目 `.env` 中添加以下配置，然后重启后端。`LLM_BASE_URL` 填到 API 根路径，例如 `https://api.openai.com/v1`，应用会追加 `/chat/completions`。
+
+```dotenv
+LLM_PROVIDER=openai_compatible
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_MODEL=<服务商提供的模型名>
+LLM_API_KEY=<仅保存在本机的密钥>
+LLM_TIMEOUT_SECONDS=30
+```
+
+兼容的本机服务可以使用回环 HTTP 地址。无需鉴权的本机服务可将 `LLM_API_KEY` 留空。模型服务会收到用户输入和已注册的业务术语目录。请使用获准处理这些内容的模型地址。数据库凭据和查询结果仅在本地执行链路中使用。
+
+网页「智能问数」、圈客查询及 `scripts/run_agent_real.py` 使用同一配置。模型可以识别带原文依据的业务术语，也可以判断已识别的多个值是分别统计还是旧值和新值。明确的简单查询、缺少统计时间的追问和 Customer 360 的内部查询由本地处理。应用核验模型选用的词语和原文，再按业务字典生成 Query Plan，校验后编译 SQL 并通过 Guardrail。查询 Trace 中 `extract_query_intent` 和 `interpret_query_structure` 记录模型识别结果。将 `LLM_PROVIDER` 改为 `disabled` 后重启即可关闭。
+
 前端开发模式：
 
 ```powershell

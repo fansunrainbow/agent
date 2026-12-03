@@ -19,11 +19,21 @@ class EntityResolver:
         self.entity_rules = self.store.yaml("entity_rules.yaml").get("entities", {})
 
     def extract_mentions(self, query: str, state: AgentState | None = None) -> list[dict[str, Any]]:
+        count_request = r"客户(?:总?数(?:量)?|人数|有多少)[？?。]?"
+        if re.fullmatch(rf"(?:请)?(?:查询|统计)?(?:全部|所有)?{count_request}", query):
+            return []
         mentions: list[dict[str, Any]] = []
         typed_conditions = [
             item for item in (state.grounded_conditions if state is not None else [])
             if item.status == "resolved" and item.semantic_type in {"metric", "dimension", "concept"}
         ]
+        if any(
+            item.target == "city" and item.operator == "eq" and re.fullmatch(
+                rf"(?:请)?(?:查询|统计)?{re.escape(item.original_surface)}市?(?:的)?{count_request}", query,
+            )
+            for item in typed_conditions
+        ):
+            return []
 
         def covered_by_categorical_dimension(entity_type: str, surface: str) -> bool:
             entity_table = self.entity_rules.get(entity_type, {}).get("source_table")

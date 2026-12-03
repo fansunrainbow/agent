@@ -30,8 +30,9 @@ class MetadataCatalog:
         self.entity_relations = self._load("entity_relations.yaml").get("relations", {})
 
     def _load(self, name: str) -> dict[str, Any]:
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
         with (self.metadata_dir / name).open("r", encoding="utf-8") as handle:
-            return yaml.safe_load(handle) or {}
+            return yaml.load(handle, Loader=loader) or {}
 
     def table_columns(self, table: str) -> set[str]:
         columns = self.tables.get(table, {}).get("columns", {})

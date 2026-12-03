@@ -10,6 +10,8 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class StructuredLLMProvider(ABC):
+    requires_grounded_plan = False
+
     @abstractmethod
     def generate_structured(
         self,

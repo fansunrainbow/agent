@@ -5,9 +5,12 @@ import re
 import unicodedata
 
 
+_STRIP_PUNCT_RE = re.compile(r"[\s，。；、：:！？?（）()\[\]{}]+")
+
+
 def normalize_text(value: object) -> str:
     text = unicodedata.normalize("NFKC", str(value or "")).lower().strip()
-    return re.sub(r"[\s，。；、：:！？?（）()\[\]{}]+", "", text)
+    return _STRIP_PUNCT_RE.sub("", text)
 
 
 def partial_ratio(needle: str, haystack: str) -> float:

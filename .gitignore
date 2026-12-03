@@ -22,3 +22,4 @@ benchmark/reports/
 benchmark/datasets/real_db_gold.jsonl
 benchmark/reports/real_db_final/pytest_tmp_*/
 benchmark/reports/real_db_final/release_verify_tmp_*/
+.codegraph/

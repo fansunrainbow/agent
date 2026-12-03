@@ -42,6 +42,13 @@ class ResultNormalizer:
                 records.sort(key=lambda item: (item.get(bucket) is None, str(item.get(bucket))))
         elif intent in {"group_analysis", "segment_analysis"}:
             groups = artifact.query_plan.get("group_by", [])
+            for key, values in artifact.count_groups.items():
+                if set(columns) == {key, "customer_count"}:
+                    existing = {record.get(key) for record in records}
+                    for value in map(cls.value, values):
+                        if value not in existing:
+                            records.append({key: value, "customer_count": 0})
+                            existing.add(value)
             records.sort(key=lambda item: tuple(str(item.get(key)) for key in groups))
         elif intent in {"customer_selection", "entity_lookup"} and not artifact.query_plan.get("order_by"):
             records.sort(key=lambda item: json.dumps(item, ensure_ascii=False, sort_keys=True, default=str))

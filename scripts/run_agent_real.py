@@ -6,11 +6,14 @@ from pathlib import Path
 from time import perf_counter
 import sys
 
+from dotenv import load_dotenv
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agent.orchestrator import AgentOrchestrator
+from agent.llm.config import load_llm_provider
 from database import DatabaseConfig, create_readonly_connection
 from database.privacy import safe_records
 from guardrail.execution_manager import ExecutionManager
@@ -27,7 +30,8 @@ def main() -> int:
 
     total_started = perf_counter()
     plan_started = perf_counter()
-    state = AgentOrchestrator().run(args.query)
+    load_dotenv(ROOT / ".env", override=False)
+    state = AgentOrchestrator(provider=load_llm_provider()).run(args.query)
     plan_ms = round((perf_counter() - plan_started) * 1000, 3)
     payload: dict = {
         "query": args.query, "mode": "REAL_DB" if args.execute else "DRY_RUN",

@@ -39,6 +39,11 @@ class AgentState(BaseModel):
     conversation_context: dict[str, Any] = Field(default_factory=dict)
     routed_tools: list[str] = Field(default_factory=list)
     grounded_conditions: list[GroundedCondition] = Field(default_factory=list)
+    grouped_dimension: str | None = None
+    combined_dimension: str | None = None
+    dimension_alternatives: list[list[tuple[str, str]]] = Field(default_factory=list)
+    exclusion_or_scoped: bool = False
+    replacement_conflict: bool = False
     retrieved_metrics: list[dict[str, Any]] = Field(default_factory=list)
     retrieved_dimensions: list[dict[str, Any]] = Field(default_factory=list)
     retrieved_concepts: list[dict[str, Any]] = Field(default_factory=list)

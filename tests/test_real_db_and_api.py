@@ -149,6 +149,136 @@ def test_saved_chat_context_survives_service_restart(monkeypatch, tmp_path):
     assert len(ApplicationService(history_path).get_conversation(conversation_id)) == 4
 
 
+def test_replacing_city_preserves_customer_count(monkeypatch):
+    monkeypatch.setattr(MetadataStore, "csv_rows", lambda *_: [])
+    monkeypatch.setattr(
+        "webapp.service._load_geographic_values",
+        lambda dimension: ("南京市", "苏州市") if dimension == "city" else (),
+    )
+    service = ApplicationService()
+    first = service.chat("南京客户有多少？")
+    assert first["status"] == "ready"
+    revised = service.chat("把城市改成苏州", first["conversation_id"])
+    assert revised["status"] == "ready"
+    assert revised["query_plan"]["context"]["operation"] == "refine"
+    assert revised["query_plan"]["metrics"] == ["customer_count"]
+    assert revised["query_plan"]["output"]["mode"] == "aggregate"
+    assert "苏州市" in revised["params"].values()
+    assert "南京市" not in revised["params"].values()
+    unknown_city = service.chat("把城市改成火星城", first["conversation_id"])
+    assert unknown_city["status"] == "needs_clarification"
+    assert unknown_city["query_plan"]["metrics"] == ["customer_count"]
+    assert unknown_city["sql"] is None
+
+
+def test_grouped_city_counts_and_contextual_replacements(monkeypatch):
+    monkeypatch.setattr(MetadataStore, "csv_rows", lambda *_: [])
+    monkeypatch.setattr(
+        "webapp.service._load_geographic_values",
+        lambda dimension: ("南京市", "苏州市", "上海市") if dimension == "city" else (),
+    )
+    service = ApplicationService()
+    grouped = service.chat("南京和苏州客户分别有多少？")
+    assert grouped["status"] == "ready"
+    assert grouped["query_plan"]["group_by"] == ["city"]
+    assert "GROUP BY" in grouped["sql"]
+    assert {"南京市", "苏州市"}.issubset(grouped["params"].values())
+
+    for followup in ("把南京换成苏州", "把城市改成苏州，其他条件不变"):
+        previous = service.chat("南京女性客户有多少？")
+        amended = service.chat(followup, previous["conversation_id"])
+        assert amended["status"] == "ready"
+        assert amended["query_plan"]["metrics"] == ["customer_count"]
+        assert {(f["target"], f["value"]) for f in amended["query_plan"]["filters"]} == {
+            ("city", "苏州"), ("gender", "female"),
+        }
+
+    previous = service.chat("南京女性客户有多少？")
+    mismatch = service.chat("把上海换成苏州", previous["conversation_id"])
+    assert mismatch["status"] == "needs_clarification"
+    assert mismatch["sql"] is None
+    assert {f["target"]: f["value"] for f in mismatch["query_plan"]["filters"]}["city"] == "南京"
+
+
+def test_city_unions_preserve_other_filters_and_groups_include_zeros(monkeypatch):
+    from guardrail.result_normalizer import ResultNormalizer
+
+    monkeypatch.setattr(MetadataStore, "csv_rows", lambda *_: [])
+    monkeypatch.setattr(
+        "webapp.service._load_geographic_values",
+        lambda dimension: ("南京市", "苏州市", "无锡市") if dimension == "city" else (),
+    )
+    service = ApplicationService()
+    for question in ("南京和苏州客户一共有多少？", "南京或苏州的女性客户有多少？"):
+        response = service.chat(question)
+        assert response["status"] == "ready"
+        filters = {item["target"]: item for item in response["query_plan"]["filters"]}
+        assert filters["city"]["operator"] == "in"
+        assert set(filters["city"]["value"]) == {"南京", "苏州"}
+        if "女性" in question:
+            assert filters["gender"]["value"] == "female"
+
+    for question, existing_row, expected_row in (
+        ("南京和无锡的女性客户分别有多少？", ("南京市", 9), {"city": "无锡市", "customer_count": 0}),
+        ("南京和苏州的钻石客户分别有多少？", ("苏州市", 30), {"city": "南京市", "customer_count": 0}),
+    ):
+        response = service.chat(question)
+        assert response["status"] == "ready"
+        assert response["query_plan"]["intent"] == "group_analysis"
+        artifact = service.artifacts[response["query_id"]]
+        rows = ResultNormalizer.normalize([existing_row], ["city", "customer_count"], artifact)
+        assert expected_row in rows
+        assert {"city": existing_row[0], "customer_count": existing_row[1]} in rows
+
+    excluded = service.chat("排除休眠、销户后客户有多少？")
+    assert excluded["status"] == "ready"
+    assert {(item["operator"], item["value"]) for item in excluded["query_plan"]["filters"]} == {
+        ("neq", "closed"), ("neq", "dormant_confirmed"),
+    }
+
+
+def test_paired_alternatives_exclusions_and_implicit_counts(monkeypatch):
+    monkeypatch.setattr(MetadataStore, "csv_rows", lambda *_: [])
+    monkeypatch.setattr("webapp.service._load_geographic_values",
+                        lambda dimension: ("南京市", "苏州市") if dimension == "city" else ())
+    service = ApplicationService()
+    paired = service.chat("南京女性或苏州男性客户有多少？")
+    assert paired["status"] == "ready"
+    alternatives, = paired["query_plan"]["filters"]
+    assert alternatives["logic"] == "or"
+    assert all(branch["logic"] == "and" for branch in alternatives["conditions"])
+    assert [{(item["target"], item["value"]) for item in branch["conditions"]} for branch in alternatives["conditions"]] == [
+        {("city", "南京"), ("gender", "female")}, {("city", "苏州"), ("gender", "male")},
+    ]
+
+    excluded = service.chat("排除休眠或销户后客户有多少？")
+    assert excluded["status"] == "ready"
+    assert {(item["operator"], item["value"]) for item in excluded["query_plan"]["filters"]} == {
+        ("neq", "closed"), ("neq", "dormant_confirmed"),
+    }
+
+    for question in ("南京和苏州的女性客户有多少？", "南京和苏州的女性客户合计多少？"):
+        count = service.chat(question)
+        assert count["status"] == "ready"
+        assert count["query_plan"]["metrics"] == ["customer_count"]
+        city = next(item for item in count["query_plan"]["filters"] if item["target"] == "city")
+        assert city["operator"] == "in" and set(city["value"]) == {"南京", "苏州"}
+
+
+def test_missing_holding_date_prompts_and_accepts_date_reply(monkeypatch):
+    product = {"prdt_id": "9900269727", "prdt_name": "贵州茅台"}
+    monkeypatch.setattr(MetadataStore, "csv_rows", lambda _, table: [product] if table == "dim_product" else [])
+    service = ApplicationService()
+    initial = service.chat("持有贵州茅台的客户有多少？")
+    assert initial["status"] == "needs_clarification"
+    assert initial["sql"] is None and initial["params"] == {}
+    assert "截至日期" in initial["message"]
+    revised = service.chat("2026年3月31日", initial["conversation_id"])
+    assert revised["status"] == "ready"
+    assert revised["query_plan"]["metrics"] == ["customer_count"]
+    assert revised["query_plan"]["time_range"] == {"type": "absolute_date", "date": "2026-03-31"}
+
+
 def test_quarter_clarification_accepts_year_as_a_separate_reply(monkeypatch):
     monkeypatch.setattr(MetadataStore, "csv_rows", lambda *_: [])
     service = ApplicationService()

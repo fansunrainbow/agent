@@ -1,18 +1,56 @@
 from __future__ import annotations
 
 from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Any
 
 from agent.models import ToolResult
-from agent.services.metadata_store import MetadataStore
+from agent.services.metadata_store import MetadataStore, _ORIGINAL_CSV_ROWS
 
 from .matching import normalize_text
+
+
+def _index_rows(rows: list[dict[str, str]], search_fields: tuple[str, ...]) -> tuple[dict[str, list[int]], tuple[int, ...]]:
+    index: dict[str, list[int]] = {}
+    lengths = set()
+    for position, row in enumerate(rows):
+        values = {normalize_text(row.get(field)) for field in search_fields}
+        for value in values - {""}:
+            index.setdefault(value, []).append(position)
+            if len(value) >= 2:
+                lengths.add(len(value))
+    return index, tuple(sorted(lengths))
+
+
+@lru_cache(maxsize=32)
+def _build_index_from_csv(
+    path_str: str, mtime_ns: int, size: int, search_fields: tuple[str, ...],
+) -> tuple[dict[str, list[int]], tuple[int, ...]]:
+    from agent.services.metadata_store import _load_csv_file
+
+    return _index_rows(_load_csv_file(path_str, mtime_ns, size), search_fields)
 
 
 class EntityTool:
     def __init__(self, store: MetadataStore | None = None):
         self.store = store or MetadataStore()
         self.rules = self.store.yaml("entity_rules.yaml").get("entities", {})
+        self._index = lru_cache(maxsize=len(self.rules))(self._build_index)
+
+    def _build_index(self, entity_type: str) -> tuple[dict[str, list[int]], tuple[int, ...]]:
+        rule = self.rules[entity_type]
+        table = rule["source_table"]
+        search_fields = tuple(rule["search_fields"])
+        can_use_file_cache = (
+            type(self.store).csv_rows is _ORIGINAL_CSV_ROWS
+            and "csv_rows" not in self.store.__dict__
+        )
+        if can_use_file_cache:
+            path = self.store.csv_path_for_table(table)
+            if path is not None:
+                st = path.stat()
+                return _build_index_from_csv(str(path), st.st_mtime_ns, st.st_size, search_fields)
+        return _index_rows(self.store.csv_rows(table), search_fields)
 
     def _resolved_record(self, entity_type: str, row: dict[str, str], score: float) -> dict[str, Any]:
         rule = self.rules[entity_type]
@@ -38,10 +76,8 @@ class EntityTool:
         rows = self.store.csv_rows(rule.get("source_table"))
         search_fields = rule.get("search_fields", [])
         normalized_surface = normalize_text(surface)
-        exact_rows = []
-        for row in rows:
-            if any(normalize_text(row.get(field)) == normalized_surface for field in search_fields):
-                exact_rows.append(row)
+        index, _ = self._index(entity_type)
+        exact_rows = [rows[position] for position in index.get(normalized_surface, [])]
 
         limit = max_candidates or int(rule.get("matching", {}).get("max_candidates", 10))
         if exact_rows:
@@ -61,16 +97,29 @@ class EntityTool:
                 0.0,
             )
 
-        scored: list[tuple[float, dict[str, str]]] = []
-        for row in rows:
-            score = max(
-                (SequenceMatcher(None, normalized_surface, normalize_text(row.get(field))).ratio() for field in search_fields),
-                default=0.0,
-            )
+        surface_len = len(normalized_surface)
+        min_len = int(surface_len * 0.5625)
+        max_len = int(surface_len / 0.5625) + 1
+        surface_chars = set(normalized_surface)
+        matcher = SequenceMatcher(None, "", normalized_surface)
+        best_by_pos: dict[int, float] = {}
+        for key, positions in index.items():
+            key_len = len(key)
+            if key_len < min_len or key_len > max_len or surface_chars.isdisjoint(key):
+                continue
+            matcher.set_seq1(key)
+            if matcher.quick_ratio() < 0.72:
+                continue
+            score = matcher.ratio()
             if score >= 0.72:
-                scored.append((score, row))
-        scored.sort(key=lambda item: item[0], reverse=True)
-        candidates = [self._resolved_record(entity_type, row, score) for score, row in scored[:limit]]
+                for pos in positions:
+                    if score > best_by_pos.get(pos, 0.0):
+                        best_by_pos[pos] = score
+        scored = sorted(
+            ((score, pos, rows[pos]) for pos, score in best_by_pos.items()),
+            key=lambda item: (-item[0], item[1]),
+        )
+        candidates = [self._resolved_record(entity_type, row, score) for score, _, row in scored[:limit]]
         if not candidates:
             status = "not_found"
             confidence = 0.0
@@ -90,12 +139,19 @@ class EntityTool:
         normalized_query = normalize_text(query)
         mentions: list[dict[str, str]] = []
         for entity_type, rule in self.rules.items():
-            table = rule.get("source_table")
-            for row in self.store.csv_rows(table):
-                for field in rule.get("search_fields", []):
+            index, lengths = self._index(entity_type)
+            matching_keys = {
+                key for size in lengths if size <= len(normalized_query)
+                for start in range(len(normalized_query) - size + 1)
+                if (key := normalized_query[start:start + size]) in index
+            }
+            positions = sorted({position for key in matching_keys for position in index[key]})
+            rows = self.store.csv_rows(rule["source_table"])
+            for position in positions:
+                row = rows[position]
+                for field in rule["search_fields"]:
                     value = row.get(field, "")
-                    normalized_value = normalize_text(value)
-                    if len(normalized_value) >= 2 and normalized_value in normalized_query:
+                    if normalize_text(value) in matching_keys:
                         mentions.append({"entity_type": entity_type, "surface": value})
         unique = {(item["entity_type"], item["surface"]): item for item in mentions}
         ordered = sorted(unique.values(), key=lambda item: len(normalize_text(item["surface"])), reverse=True)

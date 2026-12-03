@@ -10,12 +10,17 @@ beforeEach(()=>{
   global.fetch=vi.fn(async (url,options)=>({ok:true,json:async()=>url==='/api/health'?{status:'ok',mode:'DEMO / DRY RUN'}:url==='/api/benchmark/summary'?{real_db_status:'NOT_MEASURED'}:{...ready,...(options?{}:{})}}))
 })
 
+async function renderApp() {
+  render(<App/>)
+  await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/health', expect.anything()))
+}
+
 describe('Stage 9 acceptance surfaces',()=>{
-  it('renders chat ready flow',()=>{render(<App/>);expect(screen.getAllByText('智能问数').length).toBeGreaterThan(0)})
-  it('renders clarification-capable chat',()=>{render(<App/>);expect(screen.getByText(/今天想了解/)).toBeInTheDocument()})
-  it('renders the execution inspector',()=>{render(<App/>);expect(screen.getByRole('complementary',{name:'查询执行详情'})).toBeInTheDocument()})
-  it('renders guardrail checks',()=>{render(<App/>);expect(screen.getByText('SQL 安全')).toBeInTheDocument();expect(screen.getAllByText('待检查')).toHaveLength(6)})
-  it('separates SQL and parameters',()=>{render(<App/>);expect(screen.getByText('生成的 SQL')).toBeInTheDocument();expect(screen.getByText('绑定参数')).toBeInTheDocument()})
+  it('renders chat ready flow',async()=>{await renderApp();expect(screen.getAllByText('智能问数').length).toBeGreaterThan(0)})
+  it('renders clarification-capable chat',async()=>{await renderApp();expect(screen.getByText(/今天想了解/)).toBeInTheDocument()})
+  it('renders the execution inspector',async()=>{await renderApp();expect(screen.getByRole('complementary',{name:'查询执行详情'})).toBeInTheDocument()})
+  it('renders guardrail checks',async()=>{await renderApp();expect(screen.getByText('SQL 安全')).toBeInTheDocument();expect(screen.getAllByText('待检查')).toHaveLength(6)})
+  it('separates SQL and parameters',async()=>{await renderApp();expect(screen.getByText('生成的 SQL')).toBeInTheDocument();expect(screen.getByText('绑定参数')).toBeInTheDocument()})
   it('expands query plan filters with readable values and preserves logical groups', async () => {
     const filters = [
       {id: 'f1', target: 'customer_status', operator: 'not_in', value: ['2000005', '2000004']},
@@ -205,8 +210,8 @@ describe('Stage 9 acceptance surfaces',()=>{
     expect(screen.getByText('查询成本超限')).toBeInTheDocument()
     expect(screen.queryByText('90%')).not.toBeInTheDocument()
   })
-  it('shows real-db dry-run badge',()=>{render(<App/>);expect(screen.getByText('DEMO / DRY RUN')).toBeInTheDocument()})
-  it('has timeout-safe status presentation',()=>{render(<App/>);expect(screen.getByText('结果检查')).toBeInTheDocument()})
+  it('shows real-db dry-run badge',async()=>{await renderApp();expect(screen.getByText('DEMO / DRY RUN')).toBeInTheDocument()})
+  it('has timeout-safe status presentation',async()=>{await renderApp();expect(screen.getByText('结果检查')).toBeInTheDocument()})
   it('shows trace stages without status captions and keeps cost warnings and measured latency', async () => {
     global.fetch = vi.fn(async url => ({
       ok: true,
@@ -232,7 +237,7 @@ describe('Stage 9 acceptance surfaces',()=>{
     expect(page.getByText('查询成本').parentElement).toHaveTextContent('已拦截')
     expect(screen.getByText('22 毫秒')).toBeInTheDocument()
   })
-  it('shows final result and result validation surfaces',()=>{render(<App/>);expect(screen.getByText('查询结果')).toBeInTheDocument();expect(screen.getByText('结果校验')).toBeInTheDocument()})
+  it('shows final result and result validation surfaces',async()=>{await renderApp();expect(screen.getByText('查询结果')).toBeInTheDocument();expect(screen.getByText('结果校验')).toBeInTheDocument()})
   it('requests real execution when health reports REAL_DB',async()=>{
     global.fetch=vi.fn(async (url,options)=>({ok:true,json:async()=>url==='/api/health'?{status:'ok',mode:'REAL_DB'}:url==='/api/benchmark/summary'?{real_db_status:'MEASURED'}:{...ready,mode:'REAL_DB'}}))
     render(<App/>); await screen.findByText('REAL_DB'); fireEvent.click(screen.getByRole('button',{name:'发送'}))

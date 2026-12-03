@@ -41,6 +41,10 @@ mappings:
       closed: "2000004"
       dormant_confirmed: "2000005"
 
+    input_aliases:
+      dormant_confirmed:
+        - 休眠
+
 
   gender:
     name: 性别

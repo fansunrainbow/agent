@@ -14,10 +14,13 @@ from agent.services.audit_logger import JsonlAuditLogger
 from agent.services.concept_expander import ConceptExpander
 from agent.services.context_manager import ContextManager
 from agent.services.entity_resolver import EntityResolver
+from agent.services.intent_extractor import IntentExtractor
 from agent.services.metadata_store import MetadataStore
+from agent.services.query_structure import KEEP_REMAINDER, resolve_query_structure
 from agent.services.query_text import normalize_query_text
 from agent.services.semantic_retriever import SemanticRetriever
 from agent.tool_router import ToolRouter
+from query_plan.canonicalizer import CanonicalizationContext, canonicalize_filter
 from scripts.validate_query_plan import load_registries, validate_plan_data
 
 
@@ -35,11 +38,13 @@ class AgentOrchestrator:
         self.concept_expander = ConceptExpander(self.store)
         self.entity_resolver = EntityResolver(self.store)
         self.router = ToolRouter()
-        self.planner = Planner(self.store, provider=provider)
+        self.intent_extractor = IntentExtractor(provider, self.store) if provider and provider.requires_grounded_plan else None
+        self.planner = Planner(self.store, provider=None if self.intent_extractor else provider)
         self.repair = RepairEngine()
         self.clarification = ClarificationEngine()
         self.registries = load_registries()
         self.dictionary = self.store.yaml("business_dictionary.yaml").get("dictionary", {})
+        self.dimensions = self.store.yaml("dimensions.yaml").get("dimensions", {})
         self.logger = JsonlAuditLogger(audit_log) if audit_log else None
 
     @staticmethod
@@ -174,8 +179,50 @@ class AgentOrchestrator:
                 })
         return errors
 
-    def run(self, user_query: str, conversation_context: dict[str, Any] | None = None) -> AgentState:
+    def run(self, user_query: str, conversation_context: dict[str, Any] | None = None, *, use_model: bool = True) -> AgentState:
         started = perf_counter()
+        state = self._run_local(user_query, conversation_context, use_model=use_model)
+        if use_model and self.intent_extractor and self.intent_extractor.applies(state):
+            try:
+                rewritten, count = self.intent_extractor.interpret(state)
+            except Exception:
+                state.add_trace("extract_query_intent", "failed", source="provider", output_summary={"error_code": "INTENT_PROVIDER_ERROR"})
+            else:
+                outcome = "confirmed" if count else "no_match"
+                if rewritten != normalize_query_text(user_query):
+                    candidate = self._run_local(rewritten, conversation_context)
+                    if candidate.status == AgentStatus.READY and self._preserves_known_conditions(state, candidate):
+                        state = candidate
+                        outcome = "applied"
+                    else:
+                        outcome = "rejected"
+                state.add_trace("extract_query_intent", outcome, source="provider", output_summary={"supported_terms": count})
+
+        state.user_query = user_query
+        state.latency_ms = round((perf_counter() - started) * 1000, 3)
+        state.add_trace("finish", state.status.value, output_summary={"latency_ms": state.latency_ms})
+        if self.logger:
+            self.logger.write(state)
+        return state
+
+    @staticmethod
+    def _preserves_known_conditions(original: AgentState, candidate: AgentState) -> bool:
+        baseline, revised = original.query_plan or {}, candidate.query_plan or {}
+        context = CanonicalizationContext()
+        for field in ("filters", "having"):
+            revised_filters = [canonicalize_filter(item, context) for item in revised.get(field, [])]
+            if any(canonicalize_filter(item, context) not in revised_filters for item in baseline.get(field, [])):
+                return False
+        for field in ("metrics", "dimensions"):
+            if not set(baseline.get(field, [])).issubset(revised.get(field, [])):
+                return False
+        return all(not baseline.get(field) or baseline[field] == revised.get(field) for field in (
+            "time_range", "entities", "group_by", "order_by", "limit",
+        ))
+
+    def _run_local(
+        self, user_query: str, conversation_context: dict[str, Any] | None = None, *, use_model: bool = False,
+    ) -> AgentState:
         context = deepcopy(conversation_context) if conversation_context else {}
         query = normalize_query_text(user_query) or user_query
         previous = context.get("previous_plan")
@@ -187,6 +234,8 @@ class AgentOrchestrator:
                 "patch_operation": [], "patch_target": [], "changes": [],
                 "status_before": previous.get("status"),
             }
+        if context.get("previous_plan"):
+            query = KEEP_REMAINDER.sub("", query).strip() or "保持不变"
         previous_time = (context.get("previous_plan") or {}).get("time_range")
         if "reference_date" not in context and isinstance(previous_time, dict):
             reference_period = previous_time.get("period") if isinstance(previous_time.get("period"), dict) else previous_time
@@ -196,6 +245,12 @@ class AgentOrchestrator:
         state = AgentState(user_query=query, conversation_context=context)
         try:
             self.retriever.retrieve(state)
+            provider = self.intent_extractor.provider if use_model and self.intent_extractor else None
+            rewritten = resolve_query_structure(state, self.dimensions, provider)
+            if rewritten:
+                state.user_query = rewritten
+                state.grounding_sources.clear()
+                self.retriever.retrieve(state)
             self.concept_expander.expand(state)
             self.entity_resolver.resolve(state)
             state.routed_tools = self.router.route(state)
@@ -215,7 +270,7 @@ class AgentOrchestrator:
                 )
                 state.clarification_needed = state.clarification.needed
                 state.status = AgentStatus.NEEDS_CLARIFICATION if state.clarification_needed else AgentStatus.ERROR
-                return self._finish(state, started, user_query)
+                return state
 
             state.query_plan = self._serialize_plan(planned.plan)
             validation = validate_plan_data(state.query_plan, self.registries, source=f"agent:{state.query_id}")
@@ -282,19 +337,11 @@ class AgentOrchestrator:
                 )
                 state.clarification_needed = state.clarification.needed
                 state.status = AgentStatus.UNSUPPORTED if state.clarification.unsupported else AgentStatus.NEEDS_CLARIFICATION
-            return self._finish(state, started, user_query)
+            return state
         except Exception as exc:
             state.status = AgentStatus.ERROR
             state.add_trace("orchestrator", "failed", output_summary={"error_type": type(exc).__name__, "message": str(exc)})
-            return self._finish(state, started, user_query)
-
-    def _finish(self, state: AgentState, started: float, original_query: str) -> AgentState:
-        state.user_query = original_query
-        state.latency_ms = round((perf_counter() - started) * 1000, 3)
-        state.add_trace("finish", state.status.value, output_summary={"latency_ms": state.latency_ms})
-        if self.logger:
-            self.logger.write(state)
-        return state
+            return state
 
 
 def run_agent(user_query: str, conversation_context: dict[str, Any] | None = None) -> AgentState:

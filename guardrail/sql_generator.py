@@ -74,7 +74,19 @@ class SQLGenerator:
             query_id=query_id, sql=sql, params=params.values, query_plan=plan,
             logical_plan=logical_dict, metric_aliases=logical.requested_metrics,
             selected_columns=selected, source_tables=logical.source_tables,
+            count_groups=self._explicit_count_groups(plan),
         )
+
+    def _explicit_count_groups(self, plan: dict[str, Any]) -> dict[str, list[Any]]:
+        groups = plan.get("group_by", [])
+        if (len(groups) != 1 or plan.get("metrics") != ["customer_count"]
+            or any(plan.get(key) for key in ("having", "limit", "order_by"))):
+            return {}
+        dimension = groups[0]
+        filters = [item for item in plan.get("filters", []) if item.get("target") == dimension]
+        if len(filters) != 1 or filters[0].get("operator") != "in" or filters[0].get("type") != "dimension":
+            return {}
+        return {dimension: self.catalog.storage_value(dimension, filters[0]["value"])}
 
     def _compile(
         self, plan: dict[str, Any], logical: LogicalPlan, params: ParameterBag, *, as_cohort: bool = False,

@@ -13,6 +13,8 @@ from uuid import uuid4
 from sqlalchemy.exc import SQLAlchemyError
 
 from agent.orchestrator import AgentOrchestrator
+from agent.llm import StructuredLLMProvider
+from agent.llm.config import load_llm_provider
 from agent.services.metadata_store import MetadataStore
 from benchmark.final_real_db_runner import FinalRealDBBenchmarkRunner
 from database import DatabaseConfig, create_readonly_connection
@@ -65,9 +67,9 @@ def _jsonable(value: Any) -> Any:
 class ApplicationService:
     """Thin application façade. It orchestrates existing services and stores display state."""
 
-    def __init__(self, history_path: Path | None = None) -> None:
+    def __init__(self, history_path: Path | None = None, *, provider: StructuredLLMProvider | None = None) -> None:
         store = MetadataStore(dimension_loader=_load_geographic_values)
-        self.agent = AgentOrchestrator(store=store)
+        self.agent = AgentOrchestrator(provider=provider, store=store)
         self.generator = SQLGenerator(MetadataCatalog(store=store))
         self.execution = ExecutionManager()
         self.marketing = MarketingTools()
@@ -98,7 +100,8 @@ class ApplicationService:
         return self.chat_history.read(conversation_id) if self.chat_history else []
 
     def chat(
-        self, message: str, conversation_id: str | None = None, execute: bool = False, *, save_history: bool = False,
+        self, message: str, conversation_id: str | None = None, execute: bool = False, *,
+        save_history: bool = False, use_model: bool = True,
     ) -> dict[str, Any]:
         previous_id = conversation_id
         conversation_id = conversation_id or uuid4().hex
@@ -106,7 +109,7 @@ class ApplicationService:
         prior = next((item for item in reversed(history) if item.get("query_plan")), None)
         context = {"previous_plan": prior["query_plan"], "parent_plan_id": prior["query_id"]} if prior else None
         started = perf_counter()
-        state = self.agent.run(message, context)
+        state = self.agent.run(message, context, use_model=use_model)
         response: dict[str, Any] = {
             "conversation_id": conversation_id, "query_id": state.query_id,
             "mode": self.database_mode(), "status": state.status.value,
@@ -153,6 +156,14 @@ class ApplicationService:
                     response["guardrail"] = checked.trace.validation
             except SQLGenerationError as exc:
                 response.update(status="guardrail_blocked", message=str(exc), guardrail={"allowed": False, "code": exc.code, "evidence": exc.evidence})
+        issues = (response.get("guardrail") or {}).get("issues", [])
+        if any(issue.get("code") == "FACT_TIME_FILTER_REQUIRED" for issue in issues):
+            question = "这项查询需要明确的持仓或交易时间。请补充截至日期、日期范围、月份或季度。"
+            plan = response["query_plan"]
+            response.update(status="needs_clarification", message=question, sql=None, params={}, query_plan={
+                **plan, "status": "needs_clarification",
+                "ambiguities": [*plan["ambiguities"], {"term": "统计时间", "type": "time", "question": question}],
+            })
         response["latency"]["end_to_end_ms"] = round((perf_counter() - started) * 1000, 3)
         if save_history and self.chat_history:
             self.chat_history.append(conversation_id, message, response)
@@ -180,7 +191,7 @@ class ApplicationService:
         if self.database_mode() != "REAL_DB":
             return {"status": "db_unavailable", "mode": self.database_mode(), "customer_id": customer_id, "message": "真实数据库未连接；不使用演示数据替代。"}
         question = f"查询客户{customer_id}的年龄、性别、客户等级、客户状态、客户类型、城市和省份"
-        response = self.chat(question, execute=True)
+        response = self.chat(question, execute=True, use_model=False)
         if response.get("status") != "success":
             return {"status": "query_failed", "mode": response.get("mode"), "customer_id": customer_id, "message": response.get("message"), "query": response}
         query_id = response["query_id"]
@@ -247,5 +258,5 @@ def create_live_benchmark_runner(connection):
     )
 
 
-service = ApplicationService(history_path=ROOT / "chat_history.sqlite")
+service = ApplicationService(history_path=ROOT / "chat_history.sqlite", provider=load_llm_provider())
 live_benchmark = LiveBenchmark(ROOT / "benchmark" / "reports" / "live" / "summary.json", create_live_benchmark_runner)

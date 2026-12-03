@@ -71,7 +71,8 @@ def test_holding_stock_category_compiles_as_scoped_exists():
     assert relation["operator"] == "exists" and relation.get("value") is None
     artifact = SQLGenerator().generate(state.query_id, state.query_plan, state.validation_result)
     assert "EXISTS (SELECT" in artifact.sql
-    assert "IN (SELECT DISTINCT" in artifact.sql
+    assert "AS (SELECT DISTINCT" in artifact.sql
+    assert "IN (SELECT rd1.prdt_id FROM scoped_relation_1_dimension_1" in artifact.sql
     assert "FROM dim_product" in artifact.sql
     assert "up_prdt_type_name = :" in artifact.sql
 

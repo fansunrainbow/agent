@@ -50,12 +50,15 @@ FILES = {
 # 基础读取
 # ============================================================
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def load_yaml(path: Path):
     if not path.exists():
         raise FileNotFoundError(f"文件不存在: {path}")
 
     with path.open("r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+        return yaml.load(f, Loader=_YAML_LOADER) or {}
 
 
 def load_json(path: Path):

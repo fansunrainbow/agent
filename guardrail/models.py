@@ -54,6 +54,7 @@ class SQLArtifact:
     metric_aliases: list[str] = field(default_factory=list)
     selected_columns: list[str] = field(default_factory=list)
     source_tables: list[str] = field(default_factory=list)
+    count_groups: dict[str, list[Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -23,6 +23,32 @@ def test_customer_count_synonyms_share_one_registered_metric(surface: str):
     assert state.query_plan["metrics"] == ["customer_count"]
 
 
+@pytest.mark.parametrize(("phrase", "expected"), [
+    ("排除休眠和销户", {("neq", "dormant_confirmed"), ("neq", "closed")}),
+    ("不包括销户客户与休眠客户", {("neq", "dormant_confirmed"), ("neq", "closed")}),
+    ("非休眠", {("neq", "dormant_confirmed")}),
+    ("不是销户", {("neq", "closed")}),
+    ("排除休眠以及销户", {("neq", "dormant_confirmed"), ("neq", "closed")}),
+    ("仅限销户", {("eq", "closed")}),
+])
+def test_customer_status_filter_keeps_the_requested_polarity(phrase, expected):
+    state = _agent(f"2026年Q1南京女性钻石客户中，{phrase}且净流入为正的客户")
+    assert state.status == "ready"
+    assert {
+        (item["operator"], item["value"])
+        for item in state.query_plan["filters"] if item["target"] == "customer_status"
+    } == expected
+
+
+def test_rdbc12_non_dormant_customer_status_is_negated():
+    state = _agent("2026年Q1末年龄30到50岁、女性、非休眠且现金资产占比至少20%的客户")
+    assert state.status == "ready"
+    assert {
+        (item["operator"], item["value"])
+        for item in state.query_plan["filters"] if item["target"] == "customer_status"
+    } == {("neq", "dormant_confirmed")}
+
+
 def test_metric_and_product_category_do_not_become_an_entity():
     state = _agent("2026年Q1股票交易额超过10万的客户")
     assert state.status == "ready"

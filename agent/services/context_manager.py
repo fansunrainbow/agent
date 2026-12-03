@@ -13,6 +13,7 @@ class ContextManager:
     SUPPORTED_ACTIONS = {item.value for item in PatchOperation}
     REMOVE_MARKERS = ("去掉", "移除", "删除", "不要", "不看", "取消")
     REPLACE_MARKERS = ("换成", "改成", "改为", "替换为")
+    BA_REPLACEMENT_PREFIX = re.compile(rf"^\s*(?:请|再|然后|同时|并且)*把(?=[^，,。；;！？!?]+?(?:{'|'.join(REPLACE_MARKERS)}))")
     KEEP_MARKERS = ("不变", "还是看", "继续看", "按刚才", "保持", "保留")
     NEW_TASK_MARKERS = ("换个问题", "另一个问题", "重新查", "重新查询", "新问题")
 
@@ -24,6 +25,8 @@ class ContextManager:
     def uses_previous_plan(cls, query: str, previous: dict[str, Any]) -> bool:
         if cls.is_new_task(query):
             return False
+        if cls.BA_REPLACEMENT_PREFIX.match(query):
+            return True
         if query.lstrip(" ，,").startswith((
             "那就", "那么", "那只", "那再", "再", "接着", "只看", "继续", "从低到高", "从高到低",
             "升序", "降序", "不限制", "上述", "其中", "这些客户", "这批客户",
@@ -134,7 +137,7 @@ class ContextManager:
         """
         if not any(marker in query for marker in cls.REPLACE_MARKERS):
             return None
-        payload = query
+        payload = cls.BA_REPLACEMENT_PREFIX.sub("", query, count=1)
         for marker in cls.REPLACE_MARKERS:
             payload = payload.replace(marker, "")
         for request in requested_operations:
